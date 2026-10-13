@@ -1,0 +1,223 @@
+/*
+ * Copyright (c) 2026 Wolif
+ * All rights reserved.
+ */
+#include "models.h"
+
+#include <cmath>
+
+namespace wolif {
+namespace hmi {
+
+/* ---------- AppModel ---------- */
+AppModel::AppModel(QObject* parent) : QObject(parent) {}
+
+void AppModel::setRole(const QString& r) {
+    if (role == r) return;
+    role = r;
+    emit roleChanged();
+}
+
+void AppModel::setRunState(RunState s) {
+    if (runState == s) return;
+    runState = s;
+    emit runStateChanged();
+}
+
+void AppModel::setStep(int s) {
+    if (step == s) return;
+    step = s;
+    emit stepChanged();
+}
+
+void AppModel::setUnit(const QString& u) {
+    if (unit == u) return;
+    unit = u;
+    emit stepChanged();
+}
+
+void AppModel::setLastEvent(const QString& e) {
+    if (lastEvent == e) return;
+    lastEvent = e;
+    emit eventChanged();
+}
+
+/* ---------- RecipeModel ---------- */
+RecipeModel::RecipeModel(QObject* parent) : QObject(parent) {
+    names << "粗定位" << "精定位" << "打磨" << "切割" << "换刀";
+    datas << "--" << "100" << "260" << "180" << "3";
+    selStep = 2;
+}
+
+void RecipeModel::refresh() { emit listChanged(); }
+
+void RecipeModel::setSel(int i) {
+    if (i < 0 || i >= names.size()) return;
+    selStep = i;
+    emit selChanged(i);
+}
+
+void RecipeModel::move(int delta) {
+    const int n = selStep + delta;
+    if (n < 0 || n >= names.size()) return;
+    names.swapItemsAt(selStep, n);
+    datas.swapItemsAt(selStep, n);
+    selStep = n;
+    emit selChanged(n);
+    emit listChanged();
+}
+
+void RecipeModel::remove() {
+    if (names.size() <= 1) return;
+    names.removeAt(selStep);
+    datas.removeAt(selStep);
+    selStep = qMin(selStep, names.size() - 1);
+    emit selChanged(selStep);
+    emit listChanged();
+}
+
+void RecipeModel::save(const QString& name, const QString& data) {
+    if (selStep < 0 || selStep >= names.size()) return;
+    names[selStep] = name;
+    datas[selStep] = data;
+    emit selChanged(selStep);
+    emit listChanged();
+}
+
+/* ---------- ToolRackModel ---------- */
+ToolRackModel::ToolRackModel(QObject* parent) : QObject(parent) { sel = -1; }
+
+void ToolRackModel::setSel(int i) {
+    if (i < 0 || i >= 24) return;
+    sel = i;
+    emit selChanged(i);
+}
+
+bool ToolRackModel::op(const QString& inOut) {
+    if (sel < 0) return false;
+    if (inOut == "in") {
+        if (state[sel] != Empty) return false;
+        state[sel] = In;
+    } else {
+        if (state[sel] == Empty) return false;
+        state[sel] = Empty;
+    }
+    emit changed();
+    return true;
+}
+
+void ToolRackModel::allIn() {
+    for (int i = 0; i < 24; ++i)
+        if (state[i] == Empty) state[i] = In;
+    emit changed();
+}
+
+QString ToolRackModel::stateName(int s) {
+    switch (s) {
+        case Empty:     return "空位";
+        case In:        return "在位";
+        case Abnormal:  return "异常刀";
+        default:        return "需更换";
+    }
+}
+
+QString ToolRackModel::zoneName(int idx) { return idx < 12 ? "切割区" : "打磨区"; }
+
+/* ---------- DeviceModel ---------- */
+DeviceModel::DeviceModel(QObject* parent) : QObject(parent) {
+    // Offline mode: all devices offline by default
+    dev[0] = {"PLC", "离线", "off", "IP: 192.168.1.10 · Modbus TCP"};
+    dev[1] = {"非夕 Rizon", "离线", "off", "IP: 192.168.1.20 · RDK"};
+    dev[2] = {"线扫相机", "离线", "off", "IP: 192.168.2.30 · Srlink"};
+    dev[3] = {"视觉相机", "未配置", "off", "IP: —"};
+
+    // MVC: subscribe to motor telemetry events from EventBus
+    wolif::event::EventBus::instance().subscribe<wolif::event::MotorTelemetryEvent>(
+        "motor.telemetry",
+        [this](const wolif::event::MotorTelemetryEvent& e) {
+            voltage = e.voltage;
+            current = e.current;
+            rpm = e.rpm;
+            temp = e.temp;
+            emit motorDataUpdated();
+        });
+}
+
+void DeviceModel::setDevState(int idx, const QString& state, const QString& cls) {
+    if (idx < 0 || idx >= 4) return;
+    dev[idx].state = state;
+    dev[idx].cls = cls;
+    emit devChanged(idx);
+}
+
+void DeviceModel::setMotor(const QString& key, double v) {
+    if (key == "voltage") voltage = v;
+    else if (key == "current") current = v;
+    else if (key == "pwm") pwm = v;
+    else if (key == "rpm") rpm = v;
+    else if (key == "temp") temp = v;
+    else if (key == "freq") freq = v;
+    else return;
+    emit motorChanged();
+}
+
+/* ---------- TrajectoryModel ---------- */
+TrajectoryModel::TrajectoryModel(QObject* parent) : QObject(parent) {
+    names << "T-01 打磨A" << "T-02 切割B" << "T-03 打磨C";
+    sel = 0;
+    rebuild(0);
+}
+
+void TrajectoryModel::setSel(int i) {
+    if (i < 0 || i >= names.size()) return;
+    sel = i;
+    rebuild(i);
+    emit selChanged(i);
+}
+
+void TrajectoryModel::rebuild(int i) {
+    points.clear();
+    if (i == 0) {
+        points << QPointF(30, 130) << QPointF(90, 90) << QPointF(150, 140)
+               << QPointF(210, 80) << QPointF(270, 130) << QPointF(330, 100)
+               << QPointF(390, 140);
+        colorName = "#0A84FF";
+    } else if (i == 1) {
+        points << QPointF(30, 70) << QPointF(110, 70) << QPointF(190, 150)
+               << QPointF(270, 150) << QPointF(350, 70) << QPointF(400, 70);
+        colorName = "#22A06B";
+    } else {
+        points << QPointF(30, 170) << QPointF(80, 120) << QPointF(130, 170)
+               << QPointF(180, 110) << QPointF(230, 170) << QPointF(280, 100)
+               << QPointF(330, 170) << QPointF(380, 120) << QPointF(410, 170);
+        colorName = "#D9822B";
+    }
+}
+
+/* ---------- LogModel ---------- */
+LogModel::LogModel(QObject* parent) : QObject(parent) {}
+
+void LogModel::append(const QString& level, const QString& source, const QString& message) {
+    const QString line = QString("[%1] %2  %3").arg(level).arg(source).arg(message);
+    entries << line;
+    ++counter;
+    emit appended(line);
+}
+
+void LogModel::setFilter(const QString& f) {
+    if (filter == f) return;
+    filter = f;
+    emit filterChanged();
+}
+
+QString LogModel::visible() const {
+    QString out;
+    for (const auto& e : entries) {
+        if (filter != "全部" && !e.startsWith("[" + filter + "]")) continue;
+        out += e + "\n";
+    }
+    return out;
+}
+
+}  // namespace hmi
+}  // namespace wolif
