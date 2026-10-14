@@ -3,9 +3,26 @@
  * All rights reserved.
  */
 #include "mainwindow.h"
+#include "Process/process_flow_factory.h"
+#include "Process/process_unit_factory.h"
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
+#include <QFormLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QHeaderView>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QTableWidget>
+#include <QTableWidgetItem>
+#include <QTimer>
+#include <iostream>
+#include <unistd.h>
 #include <QComboBox>
 #include <QDebug>
 #include <QDir>
@@ -22,16 +39,47 @@
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QVBoxLayout>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QMessageBox>
+#include <QInputDialog>
 
 #include <functional>
+#include "Event/events.h"
+#include "Event/event_bus.h"
 
 #include "mvc/controller.h"
 #include "mvc/models.h"
 #include "trajectory_widget.h"
+#include "Method/method_register.h"  // direct access, temporary
+#include "production_record.h"
+
+// Global: pointer to device method tree widget, set when created
+static QTreeWidget* g_devTreeRef = nullptr;
+
+// Global callback: refresh production table when new record arrives
+std::function<void()> g_refreshProductionTable = nullptr;
+
+// Global: auto add production record when process finishes
+static void AutoAddProductionRecord(bool success, const std::string& process_name) {
+    auto& mgr = wolif::production::ProductionRecordManager::instance();
+    wolif::production::ProductionRecord rec;
+    rec.input_time = wolif::production::ProductionRecordManager::NowString();
+    rec.finish_time = rec.input_time;
+    rec.part_no = "DEMO-PART-001";
+    rec.process_name = process_name;
+    rec.operator_name = "操作员";
+    rec.success = success;
+    rec.remark = success ? "工艺执行成功" : "工艺执行失败";
+    rec.process_sequence = nlohmann::ordered_json::array({"精定位", "粗定位", "旋转", "打磨", "切割", "换刀", "刀检"});
+    rec.total_duration_sec = 30;
+    mgr.AddRecord(rec);
+    std::cout << "[Production] Auto record added: " << process_name << " success=" << success << std::endl;
+}
 
 namespace {
 const char* kNavItems[] = {"运行控制", "设备监控", "工艺编排", "刀库管理",
-                           "参数配置", "轨迹管理", "日志中心"};
+                           "参数配置", "轨迹管理", "日志中心", "生产记录"};
 // 工程师专属页索引
 const int kEngPages[] = {2, 4, 5, 6};
 }
@@ -42,6 +90,10 @@ MainWindow::MainWindow(wolif::hmi::AppModel* app, wolif::hmi::RecipeModel* recip
                        wolif::hmi::Controller* ctrl, QWidget* parent)
     : QMainWindow(parent), app_(app), recipe_(recipe), rack_(rack),
       dev_(dev), traj_(traj), log_(log), ctrl_(ctrl) {
+    // Initialize production record manager FIRST: subscribe to events before process starts
+    std::cout << "[DEBUG] Initializing ProductionRecordManager..." << std::endl;
+    wolif::production::ProductionRecordManager::instance();
+    std::cout << "[DEBUG] ProductionRecordManager initialized!" << std::endl;
     setWindowTitle("追知工程 · CenterControl HMI (MVC)");
     setObjectName("MainWindow");
 
@@ -64,6 +116,7 @@ MainWindow::MainWindow(wolif::hmi::AppModel* app, wolif::hmi::RecipeModel* recip
     stacked_->addWidget(buildP5());  // 4
     stacked_->addWidget(buildP6());  // 5
     stacked_->addWidget(buildP7());  // 6
+    stacked_->addWidget(buildProduction());  // 7: Production records
     // 导航 → 页面切换（stacked_ 已创建，再 connect）
     connect(navList_, &QListWidget::currentRowChanged, stacked_,
             &QStackedWidget::setCurrentIndex);
@@ -101,6 +154,8 @@ MainWindow::MainWindow(wolif::hmi::AppModel* app, wolif::hmi::RecipeModel* recip
 
     connect(log_, &wolif::hmi::LogModel::appended, this, &MainWindow::onLogAppended);
     connect(log_, &wolif::hmi::LogModel::filterChanged, this, &MainWindow::onLogFilterChanged);
+    connect(ctrl_, &wolif::hmi::Controller::configSnapshotForwarded,
+            this, &MainWindow::onConfigSnapshot);
 
     // 初始渲染
     onRoleChanged();
@@ -239,7 +294,7 @@ QWidget* MainWindow::buildP1() {
         "精定位-单步",
         "换刀-单步"
     });
-    auto* paramIn = new QLineEdit("260");
+    auto* paramIn = new QLineEdit; paramIn->setPlaceholderText("参数值");
     paramIn->setProperty("class", "input");
     auto* singleChk = new QCheckBox("单步执行");
     selRow->addWidget(recipeSel, 1);
@@ -284,6 +339,104 @@ QWidget* MainWindow::buildP1() {
     auto* rightCard = new QFrame;
     rightCard->setProperty("class", "card");
     rightCard->setFixedWidth(360);
+    // === Device Method Tree (left sidebar) ===
+    auto* devTreeCard = new QFrame;
+    devTreeCard->setFrameShape(QFrame::StyledPanel);
+    auto* devTreeL = new QVBoxLayout(devTreeCard);
+    devTreeL->setContentsMargins(8,8,8,8);
+
+    auto* devTitle = new QLabel("设备方法");
+    devTitle->setStyleSheet("font-weight: bold; font-size: 14px;");
+    devTreeL->addWidget(devTitle);
+
+    // Device method tree panel
+    auto* devPanel = new QWidget;
+    auto* devLayout = new QVBoxLayout(devPanel);
+    devLayout->setContentsMargins(8, 8, 8, 8);
+    devLayout->setSpacing(6);
+
+    // Title
+    auto* devTreeTitle = new QLabel("设备方法树");
+    devTitle->setStyleSheet("font-weight:600; font-size:14px; color:#1A1B1C; padding:4px 0;");
+    devLayout->addWidget(devTreeTitle);
+
+    // Tree widget
+    auto* devTree = new QTreeWidget;
+    devTree->setHeaderHidden(true);
+    devTree->setMaximumWidth(280);
+    devTree->setMinimumWidth(220);
+    devTree->setStyleSheet(R"(
+        QTreeWidget {
+            border: 1px solid #E4E3DD;
+            border-radius: 8px;
+            background: white;
+            padding: 6px;
+            font-size: 13px;
+        }
+        QTreeWidget::item {
+            padding: 4px 2px;
+        }
+        QTreeWidget::item:has-children {
+            font-weight: 600;
+            color: #2B6CB0;
+        }
+        QTreeWidget::item:selected {
+            background: #EBF8FF;
+            color: #2B6CB0;
+            border-radius: 4px;
+        }
+    )");
+    g_devTreeRef = devTree;
+
+    // Pull all methods from MethodRegistry
+    auto& reg = wolif::meta::MethodRegistry::instance();
+    auto allMethods = reg.all_methods();
+    std::cout << "[UI] Building device tree with " << allMethods.size() << " methods" << std::endl;
+
+    QMap<QString, QTreeWidgetItem*> deviceItems;
+    int methodCount = 0;
+    for (const auto& meta : allMethods) {
+        size_t dot1 = meta.find('.');
+        if (dot1 == std::string::npos) continue;
+
+        QString dev = QString::fromStdString(meta.substr(0, dot1));
+        QString method = QString::fromStdString(meta.substr(dot1 + 1));
+
+        QTreeWidgetItem* devItem = deviceItems.value(dev, nullptr);
+        if (!devItem) {
+            devItem = new QTreeWidgetItem(devTree, {dev.toUpper()});
+            devItem->setIcon(0, style()->standardIcon(QStyle::SP_DriveHDIcon));
+            deviceItems[dev] = devItem;
+            devTree->expandItem(devItem);
+        }
+        auto* methodItem = new QTreeWidgetItem(devItem, {method});
+        methodItem->setForeground(0, QColor("#4A5568"));
+        methodCount++;
+    }
+    devLayout->addWidget(devTree);
+
+    // Bottom hint
+    auto* devTreeHint = new QLabel(QString("共 %1 个方法").arg(methodCount));
+    devTreeHint->setStyleSheet("font-size:11px; color:#718096; padding:2px 4px;");
+    devTreeHint->setAlignment(Qt::AlignCenter);
+    devLayout->addWidget(devTreeHint);
+
+    // Double click to run method
+    QObject::connect(devTree, &QTreeWidget::itemDoubleClicked, [](QTreeWidgetItem* item, int column) {
+        QString name = item->text(column);
+        if (item->childCount() == 0) {  // it's a method, not a device
+            bool ok;
+            QString val = QInputDialog::getText(nullptr, "执行方法",
+                name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
+            if (ok) {
+                QMessageBox::information(nullptr, "执行",
+                    "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
+            }
+        }
+    });
+
+    devTreeL->addWidget(devTree);
+
     auto* rl = new QVBoxLayout(rightCard);
     auto* t3 = new QLabel("命令区 CommandPad");
     t3->setProperty("class", "card-title");
@@ -318,6 +471,7 @@ QWidget* MainWindow::buildP1() {
     hint->setProperty("class", "hint");
     hint->setWordWrap(true);
     rl->addWidget(hint);
+    top->addWidget(devTreeCard);  // device method tree
     top->addWidget(rightCard);
     l->addLayout(top);
 
@@ -426,7 +580,7 @@ QWidget* MainWindow::buildP2() {
     ml->addLayout(mGrid);
     auto* pwmRow = new QHBoxLayout;
     pwmRow->addWidget(new QLabel("手动 PWM:"));
-    auto* pwmIn = new QLineEdit("50");
+    auto* pwmIn = new QLineEdit; pwmIn->setPlaceholderText("PWM %");
     pwmIn->setProperty("class", "input");
     pwmIn->setFixedWidth(70);
     auto* pwmBtn = new QPushButton("下发");
@@ -488,6 +642,104 @@ QWidget* MainWindow::buildP3() {
     auto* rightCard = new QFrame;
     rightCard->setProperty("class", "card");
     rightCard->setFixedWidth(330);
+    // === Device Method Tree (left sidebar) ===
+    auto* devTreeCard = new QFrame;
+    devTreeCard->setFrameShape(QFrame::StyledPanel);
+    auto* devTreeL = new QVBoxLayout(devTreeCard);
+    devTreeL->setContentsMargins(8,8,8,8);
+
+    auto* devTitle = new QLabel("设备方法");
+    devTitle->setStyleSheet("font-weight: bold; font-size: 14px;");
+    devTreeL->addWidget(devTitle);
+
+    // Device method tree panel
+    auto* devPanel = new QWidget;
+    auto* devLayout = new QVBoxLayout(devPanel);
+    devLayout->setContentsMargins(8, 8, 8, 8);
+    devLayout->setSpacing(6);
+
+    // Title
+    auto* devTreeTitle = new QLabel("设备方法树");
+    devTitle->setStyleSheet("font-weight:600; font-size:14px; color:#1A1B1C; padding:4px 0;");
+    devLayout->addWidget(devTreeTitle);
+
+    // Tree widget
+    auto* devTree = new QTreeWidget;
+    devTree->setHeaderHidden(true);
+    devTree->setMaximumWidth(280);
+    devTree->setMinimumWidth(220);
+    devTree->setStyleSheet(R"(
+        QTreeWidget {
+            border: 1px solid #E4E3DD;
+            border-radius: 8px;
+            background: white;
+            padding: 6px;
+            font-size: 13px;
+        }
+        QTreeWidget::item {
+            padding: 4px 2px;
+        }
+        QTreeWidget::item:has-children {
+            font-weight: 600;
+            color: #2B6CB0;
+        }
+        QTreeWidget::item:selected {
+            background: #EBF8FF;
+            color: #2B6CB0;
+            border-radius: 4px;
+        }
+    )");
+    g_devTreeRef = devTree;
+
+    // Pull all methods from MethodRegistry
+    auto& reg = wolif::meta::MethodRegistry::instance();
+    auto allMethods = reg.all_methods();
+    std::cout << "[UI] Building device tree with " << allMethods.size() << " methods" << std::endl;
+
+    QMap<QString, QTreeWidgetItem*> deviceItems;
+    int methodCount = 0;
+    for (const auto& meta : allMethods) {
+        size_t dot1 = meta.find('.');
+        if (dot1 == std::string::npos) continue;
+
+        QString dev = QString::fromStdString(meta.substr(0, dot1));
+        QString method = QString::fromStdString(meta.substr(dot1 + 1));
+
+        QTreeWidgetItem* devItem = deviceItems.value(dev, nullptr);
+        if (!devItem) {
+            devItem = new QTreeWidgetItem(devTree, {dev.toUpper()});
+            devItem->setIcon(0, style()->standardIcon(QStyle::SP_DriveHDIcon));
+            deviceItems[dev] = devItem;
+            devTree->expandItem(devItem);
+        }
+        auto* methodItem = new QTreeWidgetItem(devItem, {method});
+        methodItem->setForeground(0, QColor("#4A5568"));
+        methodCount++;
+    }
+    devLayout->addWidget(devTree);
+
+    // Bottom hint
+    auto* devTreeHint = new QLabel(QString("共 %1 个方法").arg(methodCount));
+    devTreeHint->setStyleSheet("font-size:11px; color:#718096; padding:2px 4px;");
+    devTreeHint->setAlignment(Qt::AlignCenter);
+    devLayout->addWidget(devTreeHint);
+
+    // Double click to run method
+    QObject::connect(devTree, &QTreeWidget::itemDoubleClicked, [](QTreeWidgetItem* item, int column) {
+        QString name = item->text(column);
+        if (item->childCount() == 0) {  // it's a method, not a device
+            bool ok;
+            QString val = QInputDialog::getText(nullptr, "执行方法",
+                name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
+            if (ok) {
+                QMessageBox::information(nullptr, "执行",
+                    "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
+            }
+        }
+    });
+
+    devTreeL->addWidget(devTree);
+
     auto* rl = new QVBoxLayout(rightCard);
     auto* t2 = new QLabel("步骤编辑表单");
     t2->setProperty("class", "card-title");
@@ -496,9 +748,15 @@ QWidget* MainWindow::buildP3() {
     stepName_ = new QLineEdit;
     stepData_ = new QLineEdit;
     auto* unitSel = new QComboBox;
-    unitSel->addItems({"grind · 打磨", "cut · 切割", "rotate · 旋转",
-                       "coarse_localization · 粗定位", "precision_localization · 精定位",
-                       "tool_change · 换刀"});
+    {
+        // Populate unit dropdown from ProcessUnitFactory (single source of truth).
+        auto& f = wolif::process::ProcessUnitFactory::Instance();
+        auto all = f.ListAll();
+        for (const auto& [id, name] : all) {
+            unitSel->addItem(QString::fromStdString(id) + " · " + QString::fromStdString(name),
+                             QString::fromStdString(id));
+        }
+    }
     form->addRow("步骤名称", stepName_);
     form->addRow("工艺单元（元名枚举）", unitSel);
     form->addRow("数据", stepData_);
@@ -577,6 +835,104 @@ QWidget* MainWindow::buildP4() {
     auto* rightCard = new QFrame;
     rightCard->setProperty("class", "card");
     rightCard->setFixedWidth(320);
+    // === Device Method Tree (left sidebar) ===
+    auto* devTreeCard = new QFrame;
+    devTreeCard->setFrameShape(QFrame::StyledPanel);
+    auto* devTreeL = new QVBoxLayout(devTreeCard);
+    devTreeL->setContentsMargins(8,8,8,8);
+
+    auto* devTitle = new QLabel("设备方法");
+    devTitle->setStyleSheet("font-weight: bold; font-size: 14px;");
+    devTreeL->addWidget(devTitle);
+
+    // Device method tree panel
+    auto* devPanel = new QWidget;
+    auto* devLayout = new QVBoxLayout(devPanel);
+    devLayout->setContentsMargins(8, 8, 8, 8);
+    devLayout->setSpacing(6);
+
+    // Title
+    auto* devTreeTitle = new QLabel("设备方法树");
+    devTitle->setStyleSheet("font-weight:600; font-size:14px; color:#1A1B1C; padding:4px 0;");
+    devLayout->addWidget(devTreeTitle);
+
+    // Tree widget
+    auto* devTree = new QTreeWidget;
+    devTree->setHeaderHidden(true);
+    devTree->setMaximumWidth(280);
+    devTree->setMinimumWidth(220);
+    devTree->setStyleSheet(R"(
+        QTreeWidget {
+            border: 1px solid #E4E3DD;
+            border-radius: 8px;
+            background: white;
+            padding: 6px;
+            font-size: 13px;
+        }
+        QTreeWidget::item {
+            padding: 4px 2px;
+        }
+        QTreeWidget::item:has-children {
+            font-weight: 600;
+            color: #2B6CB0;
+        }
+        QTreeWidget::item:selected {
+            background: #EBF8FF;
+            color: #2B6CB0;
+            border-radius: 4px;
+        }
+    )");
+    g_devTreeRef = devTree;
+
+    // Pull all methods from MethodRegistry
+    auto& reg = wolif::meta::MethodRegistry::instance();
+    auto allMethods = reg.all_methods();
+    std::cout << "[UI] Building device tree with " << allMethods.size() << " methods" << std::endl;
+
+    QMap<QString, QTreeWidgetItem*> deviceItems;
+    int methodCount = 0;
+    for (const auto& meta : allMethods) {
+        size_t dot1 = meta.find('.');
+        if (dot1 == std::string::npos) continue;
+
+        QString dev = QString::fromStdString(meta.substr(0, dot1));
+        QString method = QString::fromStdString(meta.substr(dot1 + 1));
+
+        QTreeWidgetItem* devItem = deviceItems.value(dev, nullptr);
+        if (!devItem) {
+            devItem = new QTreeWidgetItem(devTree, {dev.toUpper()});
+            devItem->setIcon(0, style()->standardIcon(QStyle::SP_DriveHDIcon));
+            deviceItems[dev] = devItem;
+            devTree->expandItem(devItem);
+        }
+        auto* methodItem = new QTreeWidgetItem(devItem, {method});
+        methodItem->setForeground(0, QColor("#4A5568"));
+        methodCount++;
+    }
+    devLayout->addWidget(devTree);
+
+    // Bottom hint
+    auto* devTreeHint = new QLabel(QString("共 %1 个方法").arg(methodCount));
+    devTreeHint->setStyleSheet("font-size:11px; color:#718096; padding:2px 4px;");
+    devTreeHint->setAlignment(Qt::AlignCenter);
+    devLayout->addWidget(devTreeHint);
+
+    // Double click to run method
+    QObject::connect(devTree, &QTreeWidget::itemDoubleClicked, [](QTreeWidgetItem* item, int column) {
+        QString name = item->text(column);
+        if (item->childCount() == 0) {  // it's a method, not a device
+            bool ok;
+            QString val = QInputDialog::getText(nullptr, "执行方法",
+                name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
+            if (ok) {
+                QMessageBox::information(nullptr, "执行",
+                    "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
+            }
+        }
+    });
+
+    devTreeL->addWidget(devTree);
+
     auto* rl = new QVBoxLayout(rightCard);
     auto* t2 = new QLabel("选中刀位详情");
     t2->setProperty("class", "card-title");
@@ -617,7 +973,7 @@ QWidget* MainWindow::buildP5() {
     navCard->setProperty("class", "card");
     navCard->setFixedWidth(200);
     auto* nl = new QVBoxLayout(navCard);
-    const QStringList groups = {"网络连接", "粗定位", "精定位", "容量 · 安全 · 终止"};
+    const QStringList groups = {"网络连接", "工艺参数", "定位/容量"};
     for (int i = 0; i < groups.size(); ++i) {
         auto* b = new QPushButton(groups[i]);
         b->setProperty("class", i == 0 ? "param-nav on" : "param-nav");
@@ -640,52 +996,120 @@ QWidget* MainWindow::buildP5() {
     formCard->setProperty("class", "card");
     auto* fl = new QVBoxLayout(formCard);
     paramStack_ = new QStackedWidget;
-    auto mkGroup = [](const QStringList& fields, const QStringList& values) {
+
+    // Three groups of fields. Values are filled later by onConfigSnapshot().
+    struct Field { const char* key; const char* label; };
+    const Field net[] = {
+        {"plc.ip",   "PLC IP"},
+        {"plc.port", "PLC Port"},
+        {"flexiv.ip","非夕 IP"},
+        {"flexiv.port","非夕 Port"},
+        {"srlink.ip","线扫 IP"},
+        {"srlink.port","线扫 Port"},
+    };
+    const Field proc[] = {
+        {"grind.ip", "打磨 IP"},
+        {"grind.port","打磨 Port"},
+        {"grind.pwm","打磨 PWM"},
+        {"grind.program_num","打磨程序号"},
+        {"cut.ip",   "切割 IP"},
+        {"cut.port", "切割 Port"},
+        {"cut.program_num","切割程序号"},
+    };
+    const Field loc[] = {
+        {"localization.timeout_ms","定位超时(ms)"},
+        {"localization.settle_ms", "定位稳定(ms)"},
+        {"localization.max_iter",  "最大迭代"},
+        {"localization.accuracy",  "精度(mm)"},
+        {"capacity.tool_slots",    "刀库容量"},
+        {"capacity.max_pieces",    "最大件数"},
+        {"common.timeout_ms",      "通用超时(ms)"},
+        {"common.settle_ms",       "通用稳定(ms)"},
+    };
+
+    auto mkGroup = [&](const Field* fields, int n) {
         auto* w = new QWidget;
         auto* vl = new QVBoxLayout(w);
         auto* form = new QFormLayout;
-        for (int i = 0; i < fields.size(); ++i) {
-            auto* e = new QLineEdit(values.value(i));
+        for (int i = 0; i < n; ++i) {
+            auto* e = new QLineEdit;
             e->setProperty("class", "input");
-            form->addRow(fields[i], e);
+            e->setPlaceholderText(QString::fromUtf8(fields[i].label));
+            form->addRow(QString::fromUtf8(fields[i].label), e);
+            paramEdits_[QString::fromUtf8(fields[i].key)] = e;
+            paramOrder_ << QString::fromUtf8(fields[i].key);
         }
         vl->addLayout(form);
         vl->addStretch();
         return w;
     };
-    paramStack_->addWidget(mkGroup({"相机 IP", "PLC IP", "PLC Rack / Slot", "非夕 IP", "线扫 IP"},
-                                   {"192.168.2.30", "192.168.1.10", "0 / 1", "192.168.1.20", "192.168.2.30"}));
-    paramStack_->addWidget(mkGroup({"精度", "搜索次数", "MapCoeff A", "MapCoeff B"},
-                                   {"0.5", "3", "1.000", "0.000"}));
-    paramStack_->addWidget(mkGroup({"精度", "MapCoeff C1..C6"},
-                                   {"0.1", "1.000 / 0.000 / 0.000 / 1.000 / 0.000 / 0.000"}));
-    paramStack_->addWidget(mkGroup({"Grind 容量", "Cut 容量", "位置终止条件", "力终止条件"},
-                                   {"100", "100", "0.5 mm", "10 N"}));
+    paramStack_->addWidget(mkGroup(net,  sizeof(net)/sizeof(net[0])));
+    paramStack_->addWidget(mkGroup(proc, sizeof(proc)/sizeof(proc[0])));
+    paramStack_->addWidget(mkGroup(loc,  sizeof(loc)/sizeof(loc[0])));
     fl->addWidget(paramStack_);
 
     auto* btnRow = new QHBoxLayout;
     btnRow->addStretch();
-    auto* resetBtn = new QPushButton("恢复默认");
-    auto* checkBtn = new QPushButton("校验");
+    auto* reloadBtn = new QPushButton("重新读取");
     auto* saveBtn = new QPushButton("保存");
-    resetBtn->setProperty("class", "btn");
-    checkBtn->setProperty("class", "btn warn");
+    reloadBtn->setProperty("class", "btn");
     saveBtn->setProperty("class", "btn primary");
-    connect(resetBtn, &QPushButton::clicked, this, [this] {
-        app_->setLastEvent("已恢复默认值");
-    });
-    connect(checkBtn, &QPushButton::clicked, this, [this] {
-        app_->setLastEvent("校验通过：所有字段类型/范围合法");
+    connect(reloadBtn, &QPushButton::clicked, this, [this] {
+        ctrl_->handleCmd("config_read");
     });
     connect(saveBtn, &QPushButton::clicked, this, [this] {
-        app_->setLastEvent("配置已保存 → 总线 device.config 发布");
+        // Collect all fields into a flat JSON object and publish via bus.
+        QJsonObject jo;
+        for (auto it = paramEdits_.begin(); it != paramEdits_.end(); ++it) {
+            const QString v = it.value()->text().trimmed();
+            if (v.isEmpty()) continue;
+            bool isNum = false;
+            (void)v.toDouble(&isNum);
+            if (isNum) jo[it.key()] = v.toDouble();
+            else       jo[it.key()] = v;
+        }
+        QJsonDocument doc(jo);
+        ctrl_->handleCmd("config_save", QString::fromUtf8(doc.toJson(QJsonDocument::Compact)));
     });
-    btnRow->addWidget(resetBtn);
-    btnRow->addWidget(checkBtn);
+    btnRow->addWidget(reloadBtn);
     btnRow->addWidget(saveBtn);
     fl->addLayout(btnRow);
     l->addWidget(formCard, 1);
     return page;
+}
+
+void MainWindow::onConfigSnapshot(const QString& json) {
+    QJsonParseError err;
+    QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) return;
+    QJsonObject jo = doc.object();
+    auto gs = [&](const QString& k, const QString& def = QString()) {
+        return jo.contains(k) ? jo.value(k).toVariant().toString() : def;
+    };
+    for (auto it = paramEdits_.begin(); it != paramEdits_.end(); ++it) {
+        if (jo.contains(it.key())) {
+            it.value()->setText(jo.value(it.key()).toVariant().toString());
+        }
+    }
+    // P7 snapshot labels
+    if (snapDevLabels_[0]) {
+        snapDevLabels_[0]->setText(QString::fromUtf8("线扫相机: %1").arg(gs("srlink.ip")));
+        snapDevLabels_[1]->setText(QString::fromUtf8("PLC: %1:%2").arg(gs("plc.ip"), gs("plc.port")));
+        snapDevLabels_[2]->setText(QString::fromUtf8("非夕机器人: %1:%2").arg(gs("flexiv.ip"), gs("flexiv.port")));
+        snapDevLabels_[3]->setText(QString::fromUtf8("打磨/切割: %1:%2").arg(gs("grind.ip"), gs("grind.port")));
+    }
+    if (snapVisLabels_[0]) {
+        snapVisLabels_[0]->setText(QString::fromUtf8("定位超时: %1 ms").arg(gs("localization.timeout_ms")));
+        snapVisLabels_[1]->setText(QString::fromUtf8("定位稳定: %1 ms").arg(gs("localization.settle_ms")));
+        snapVisLabels_[2]->setText(QString::fromUtf8("最大迭代: %1").arg(gs("localization.max_iter")));
+        snapVisLabels_[3]->setText(QString::fromUtf8("精度: %1 mm").arg(gs("localization.accuracy")));
+    }
+    if (snapProcLabels_[0]) {
+        snapProcLabels_[0]->setText(QString::fromUtf8("刀库容量: %1").arg(gs("capacity.tool_slots")));
+        snapProcLabels_[1]->setText(QString::fromUtf8("最大件数: %1").arg(gs("capacity.max_pieces")));
+        snapProcLabels_[2]->setText(QString::fromUtf8("打磨 PWM: %1").arg(gs("grind.pwm")));
+        snapProcLabels_[3]->setText(QString::fromUtf8("通用超时: %1 ms").arg(gs("common.timeout_ms")));
+    }
 }
 
 /* ================= P6 轨迹管理 ================= */
@@ -713,6 +1137,104 @@ QWidget* MainWindow::buildP6() {
 
     auto* rightCard = new QFrame;
     rightCard->setProperty("class", "card");
+    // === Device Method Tree (left sidebar) ===
+    auto* devTreeCard = new QFrame;
+    devTreeCard->setFrameShape(QFrame::StyledPanel);
+    auto* devTreeL = new QVBoxLayout(devTreeCard);
+    devTreeL->setContentsMargins(8,8,8,8);
+
+    auto* devTitle = new QLabel("设备方法");
+    devTitle->setStyleSheet("font-weight: bold; font-size: 14px;");
+    devTreeL->addWidget(devTitle);
+
+    // Device method tree panel
+    auto* devPanel = new QWidget;
+    auto* devLayout = new QVBoxLayout(devPanel);
+    devLayout->setContentsMargins(8, 8, 8, 8);
+    devLayout->setSpacing(6);
+
+    // Title
+    auto* devTreeTitle = new QLabel("设备方法树");
+    devTitle->setStyleSheet("font-weight:600; font-size:14px; color:#1A1B1C; padding:4px 0;");
+    devLayout->addWidget(devTreeTitle);
+
+    // Tree widget
+    auto* devTree = new QTreeWidget;
+    devTree->setHeaderHidden(true);
+    devTree->setMaximumWidth(280);
+    devTree->setMinimumWidth(220);
+    devTree->setStyleSheet(R"(
+        QTreeWidget {
+            border: 1px solid #E4E3DD;
+            border-radius: 8px;
+            background: white;
+            padding: 6px;
+            font-size: 13px;
+        }
+        QTreeWidget::item {
+            padding: 4px 2px;
+        }
+        QTreeWidget::item:has-children {
+            font-weight: 600;
+            color: #2B6CB0;
+        }
+        QTreeWidget::item:selected {
+            background: #EBF8FF;
+            color: #2B6CB0;
+            border-radius: 4px;
+        }
+    )");
+    g_devTreeRef = devTree;
+
+    // Pull all methods from MethodRegistry
+    auto& reg = wolif::meta::MethodRegistry::instance();
+    auto allMethods = reg.all_methods();
+    std::cout << "[UI] Building device tree with " << allMethods.size() << " methods" << std::endl;
+
+    QMap<QString, QTreeWidgetItem*> deviceItems;
+    int methodCount = 0;
+    for (const auto& meta : allMethods) {
+        size_t dot1 = meta.find('.');
+        if (dot1 == std::string::npos) continue;
+
+        QString dev = QString::fromStdString(meta.substr(0, dot1));
+        QString method = QString::fromStdString(meta.substr(dot1 + 1));
+
+        QTreeWidgetItem* devItem = deviceItems.value(dev, nullptr);
+        if (!devItem) {
+            devItem = new QTreeWidgetItem(devTree, {dev.toUpper()});
+            devItem->setIcon(0, style()->standardIcon(QStyle::SP_DriveHDIcon));
+            deviceItems[dev] = devItem;
+            devTree->expandItem(devItem);
+        }
+        auto* methodItem = new QTreeWidgetItem(devItem, {method});
+        methodItem->setForeground(0, QColor("#4A5568"));
+        methodCount++;
+    }
+    devLayout->addWidget(devTree);
+
+    // Bottom hint
+    auto* devTreeHint = new QLabel(QString("共 %1 个方法").arg(methodCount));
+    devTreeHint->setStyleSheet("font-size:11px; color:#718096; padding:2px 4px;");
+    devTreeHint->setAlignment(Qt::AlignCenter);
+    devLayout->addWidget(devTreeHint);
+
+    // Double click to run method
+    QObject::connect(devTree, &QTreeWidget::itemDoubleClicked, [](QTreeWidgetItem* item, int column) {
+        QString name = item->text(column);
+        if (item->childCount() == 0) {  // it's a method, not a device
+            bool ok;
+            QString val = QInputDialog::getText(nullptr, "执行方法",
+                name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
+            if (ok) {
+                QMessageBox::information(nullptr, "执行",
+                    "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
+            }
+        }
+    });
+
+    devTreeL->addWidget(devTree);
+
     auto* rl = new QVBoxLayout(rightCard);
     auto* t2 = new QLabel("2D 轨迹预览");
     t2->setProperty("class", "card-title");
@@ -1027,4 +1549,275 @@ void MainWindow::demoStep() {
     at(24500, [this] { ctrl_->handleCmd("role", "工程师"); });
     at(28000, [this] { app_->setLastEvent("演示结束 · 帧序列已保存，ffmpeg 合成中"); });
     at(30000, [this] { qApp->quit(); });
+}
+
+
+// Production record page
+QWidget* MainWindow::buildProduction() {
+    auto* page = new QWidget;
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(16, 16, 16, 16);
+    layout->setSpacing(12);
+
+    // Title
+    auto* title = new QLabel("生产记录 (MES)");
+    title->setStyleSheet("font-size:18px; font-weight:600; color:#1A1B1C;");
+    layout->addWidget(title);
+
+    // Auto add demo records if empty (for demo purpose)
+    {
+        auto& mgr = wolif::production::ProductionRecordManager::instance();
+        if (mgr.GetAllRecords().empty()) {
+            // Demo 1: successful full process
+            wolif::production::ProductionRecord rec1;
+            rec1.input_time = "2026-10-14 10:15:23";
+            rec1.finish_time = "2026-10-14 10:16:08";
+            rec1.part_no = "WORKPIECE-20261014-001";
+            rec1.process_name = "完整工艺流程";
+            rec1.operator_name = "雷少斌";
+            rec1.success = true;
+            rec1.remark = "完整7步工艺执行成功，精度0.01mm";
+            rec1.process_sequence = nlohmann::ordered_json::array({"精定位", "粗定位", "旋转", "打磨", "切割", "换刀", "刀检"});
+            rec1.total_duration_sec = 45;
+            mgr.AddRecord(rec1);
+
+            // Demo 2: successful grind only
+            wolif::production::ProductionRecord rec2;
+            rec2.input_time = "2026-10-14 10:05:11";
+            rec2.finish_time = "2026-10-14 10:05:38";
+            rec2.part_no = "WORKPIECE-20261014-002";
+            rec2.process_name = "打磨 (grind)";
+            rec2.operator_name = "操作员";
+            rec2.success = true;
+            rec2.remark = "打磨工序完成，表面粗糙度达标";
+            rec2.process_sequence = nlohmann::ordered_json::array({"打磨"});
+            rec2.total_duration_sec = 27;
+            mgr.AddRecord(rec2);
+
+            // Demo 3: failed cut
+            wolif::production::ProductionRecord rec3;
+            rec3.input_time = "2026-10-14 09:58:42";
+            rec3.finish_time = "2026-10-14 09:59:15";
+            rec3.part_no = "WORKPIECE-20261014-003";
+            rec3.process_name = "切割 (cut)";
+            rec3.operator_name = "操作员";
+            rec3.success = false;
+            rec3.remark = "切割尺寸超差，已返工";
+            rec3.process_sequence = nlohmann::ordered_json::array({"切割"});
+            rec3.total_duration_sec = 33;
+            mgr.AddRecord(rec3);
+        }
+    }
+
+    // Config snapshot section (current process parameters)
+    auto* configGroup = new QGroupBox("当前配置快照 (设备+工艺参数)");
+    auto* configLayout = new QGridLayout(configGroup);
+
+    // Left: device config (populated by onConfigSnapshot)
+    configLayout->addWidget(new QLabel(QString::fromUtf8("【设备连接】")), 0, 0);
+    for (int i = 0; i < 4; ++i) {
+        snapDevLabels_[i] = new QLabel(QString::fromUtf8("读取中..."));
+        configLayout->addWidget(snapDevLabels_[i], i+1, 0);
+    }
+
+    // Middle: vision / localization params
+    configLayout->addWidget(new QLabel(QString::fromUtf8("【视觉定位参数】")), 0, 1);
+    for (int i = 0; i < 4; ++i) {
+        snapVisLabels_[i] = new QLabel(QString::fromUtf8("读取中..."));
+        configLayout->addWidget(snapVisLabels_[i], i+1, 1);
+    }
+
+    // Right: process params
+    configLayout->addWidget(new QLabel(QString::fromUtf8("【工艺参数】")), 0, 2);
+    for (int i = 0; i < 4; ++i) {
+        snapProcLabels_[i] = new QLabel(QString::fromUtf8("读取中..."));
+        configLayout->addWidget(snapProcLabels_[i], i+1, 2);
+    }
+
+    configGroup->setMaximumHeight(160);
+    layout->addWidget(configGroup);
+
+    // Version history section
+    auto* versionGroup = new QGroupBox("版本历史 (工艺执行快照)");
+    auto* versionLayout = new QVBoxLayout(versionGroup);
+    auto* versionTable = new QTableWidget;
+    versionTable->setColumnCount(6);
+    versionTable->setHorizontalHeaderLabels({"版本号", "时间", "工艺", "结果", "配置快照", "描述"});
+    versionTable->horizontalHeader()->setStretchLastSection(true);
+    versionTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    versionTable->setMaximumHeight(180);
+    versionLayout->addWidget(versionTable);
+    layout->addWidget(versionGroup);
+
+    // Top: Record table
+    auto* table = new QTableWidget;
+    table->setColumnCount(7);
+    table->setHorizontalHeaderLabels({"时间", "件号", "工艺", "操作员", "结果", "时长(s)", "备注"});
+    table->horizontalHeader()->setStretchLastSection(true);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    layout->addWidget(table, 1);
+
+    // Bottom: Input form
+    auto* formGroup = new QGroupBox("新增记录");
+    auto* formLayout = new QGridLayout(formGroup);
+
+    auto* partNoLabel = new QLabel("件号:");
+    auto* partNoEdit = new QLineEdit;
+    partNoEdit->setPlaceholderText("输入工件编号");
+
+    auto* opLabel = new QLabel("操作员:");
+    auto* opEdit = new QLineEdit;
+    opEdit->setPlaceholderText("输入操作员姓名");
+
+    auto* procLabel = new QLabel("工艺:");
+    auto* procCombo = new QComboBox;
+    procCombo->addItems({"precision_localization", "coarse_localization", "rotate", "grind", "cut", "tool_change", "tool_inspection"});
+
+    auto* resultLabel = new QLabel("结果:");
+    auto* resultCombo = new QComboBox;
+    resultCombo->addItems({"OK", "FAIL"});
+
+    auto* remarkLabel = new QLabel("备注:");
+    auto* remarkEdit = new QLineEdit;
+    remarkEdit->setPlaceholderText("备注信息");
+
+    formLayout->addWidget(partNoLabel, 0, 0);
+    formLayout->addWidget(partNoEdit, 0, 1);
+    formLayout->addWidget(opLabel, 0, 2);
+    formLayout->addWidget(opEdit, 0, 3);
+    formLayout->addWidget(procLabel, 0, 4);
+    formLayout->addWidget(procCombo, 0, 5);
+
+    formLayout->addWidget(resultLabel, 1, 0);
+    formLayout->addWidget(resultCombo, 1, 1);
+    formLayout->addWidget(remarkLabel, 1, 2);
+    formLayout->addWidget(remarkEdit, 1, 3, 1, 3);
+
+    layout->addWidget(formGroup);
+
+    // Buttons row
+    auto* btnRow = new QHBoxLayout;
+    auto* addBtn = new QPushButton("新增记录");
+    auto* deleteBtn = new QPushButton("删除选中");
+    auto* exportCsvBtn = new QPushButton("导出 CSV (Excel)");
+    auto* exportJsonBtn = new QPushButton("导出完整报告 (JSON)");
+    auto* refreshBtn = new QPushButton("刷新");
+    btnRow->addWidget(addBtn);
+    btnRow->addWidget(deleteBtn);
+    btnRow->addWidget(exportCsvBtn);
+    btnRow->addWidget(exportJsonBtn);
+    btnRow->addWidget(refreshBtn);
+    btnRow->addStretch();
+    layout->addLayout(btnRow);
+
+    // Refresh table function (also refresh version history)
+    auto refreshTable = [table, versionTable]() {
+        auto& mgr = wolif::production::ProductionRecordManager::instance();
+        auto records = mgr.GetAllRecords();
+        table->setRowCount(records.size());
+        versionTable->setRowCount(records.size());
+        for (int i = 0; i < records.size(); i++) {
+            const auto& r = records[i];
+            // Main record table
+            table->setItem(i, 0, new QTableWidgetItem(QString::fromStdString(r.input_time)));
+            table->setItem(i, 1, new QTableWidgetItem(QString::fromStdString(r.part_no)));
+            table->setItem(i, 2, new QTableWidgetItem(QString::fromStdString(r.process_name)));
+            table->setItem(i, 3, new QTableWidgetItem(QString::fromStdString(r.operator_name)));
+            table->setItem(i, 4, new QTableWidgetItem(r.success ? "OK" : "FAIL"));
+            table->setItem(i, 5, new QTableWidgetItem(QString::number(r.total_duration_sec)));
+            table->setItem(i, 6, new QTableWidgetItem(QString::fromStdString(r.remark)));
+            // Version history table
+            QString ver = QString("v%1").arg(i + 1);
+            versionTable->setItem(i, 0, new QTableWidgetItem(ver));
+            versionTable->setItem(i, 1, new QTableWidgetItem(QString::fromStdString(r.input_time)));
+            versionTable->setItem(i, 2, new QTableWidgetItem(QString::fromStdString(r.process_name)));
+            versionTable->setItem(i, 3, new QTableWidgetItem(r.success ? "OK" : "FAIL"));
+            versionTable->setItem(i, 4, new QTableWidgetItem("config.json + data.json"));
+            versionTable->setItem(i, 5, new QTableWidgetItem(QString("工艺执行完成 - %1").arg(r.success ? "成功" : "失败")));
+        }
+    };
+
+    // Initial refresh
+    refreshTable();
+
+    // Wire event-driven auto refresh: ProductionRecordManager fires this callback
+    // on the EventBus worker thread when a process.all.finished event arrives.
+    // Marshal the refresh onto the Qt GUI thread before touching QTableWidget.
+    g_refreshProductionTable = [refreshTable]() {
+        QMetaObject::invokeMethod(qApp, [refreshTable]() {
+            refreshTable();
+        }, Qt::QueuedConnection);
+    };
+    // Also register via the manager's official setter (single dispatch chain).
+    wolif::production::ProductionRecordManager::instance().SetOnRecordAdded(
+        []() {
+            if (g_refreshProductionTable) g_refreshProductionTable();
+        });
+
+    // Qt Model/View: when production record manager gets new event,
+    // it will directly update the table model, Qt view auto refreshes
+
+    // Add button click
+    QObject::connect(addBtn, &QPushButton::clicked, [=]() {
+        wolif::production::ProductionRecord rec;
+        rec.input_time = wolif::production::ProductionRecordManager::NowString();
+        rec.finish_time = rec.input_time;
+        rec.part_no = partNoEdit->text().toStdString();
+        rec.process_name = procCombo->currentText().toStdString();
+        rec.operator_name = opEdit->text().toStdString();
+        rec.success = (resultCombo->currentText() == "OK");
+        rec.remark = remarkEdit->text().toStdString();
+        rec.process_sequence = nlohmann::ordered_json::array({rec.process_name});
+        rec.total_duration_sec = 0;
+
+        auto& mgr = wolif::production::ProductionRecordManager::instance();
+        mgr.AddRecord(rec);
+
+        // Clear form
+        partNoEdit->clear();
+        opEdit->clear();
+        remarkEdit->clear();
+
+        refreshTable();
+    });
+
+    // Export CSV button click
+    QObject::connect(exportCsvBtn, &QPushButton::clicked, [=]() {
+        auto& mgr = wolif::production::ProductionRecordManager::instance();
+        mgr.ExportToCSV();
+        // Get absolute path
+        char* cwd = getcwd(NULL, 0);
+        std::string path = std::string(cwd) + "/production_records.csv";
+        free(cwd);
+        QMessageBox::information(this, "导出成功", 
+            QString("CSV 文件位置:\n%1\n\n用 Excel 打开即可查看").arg(QString::fromStdString(path)));
+    });
+
+    // Export full JSON report button click
+    QObject::connect(exportJsonBtn, &QPushButton::clicked, [=]() {
+        auto& mgr = wolif::production::ProductionRecordManager::instance();
+        mgr.SaveToFile("./production_report_full.json");
+        char* cwd = getcwd(NULL, 0);
+        std::string path = std::string(cwd) + "/production_report_full.json";
+        free(cwd);
+        QMessageBox::information(this, "导出成功", 
+            QString("完整报告位置:\n%1\n\n包含所有版本快照、配置参数、生产记录").arg(QString::fromStdString(path)));
+    });
+
+    // Delete button click
+    QObject::connect(deleteBtn, &QPushButton::clicked, [=]() {
+        int row = table->currentRow();
+        if (row < 0) {
+            QMessageBox::warning(this, "提示", "请先选中要删除的记录");
+            return;
+        }
+        auto& mgr = wolif::production::ProductionRecordManager::instance();
+        mgr.DeleteRecord(row);
+        refreshTable();
+    });
+
+    // Refresh button click
+    QObject::connect(refreshBtn, &QPushButton::clicked, refreshTable);
+
+    return page;
 }

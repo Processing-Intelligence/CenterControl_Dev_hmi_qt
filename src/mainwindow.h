@@ -17,10 +17,12 @@
 
 #include <QElapsedTimer>
 #include <QMainWindow>
+#include <QMap>
 #include <QSet>
 #include <QWidget>
 
 class QLabel;
+class QLineEdit;
 class QListWidget;
 class QStackedWidget;
 class QProgressBar;
@@ -78,6 +80,7 @@ private slots:
     void onTrajChanged(int index);
     void onLogAppended(const QString& line);
     void onLogFilterChanged();
+    void onConfigSnapshot(const QString& json);
 
 private:
     // 框架构建（纯控件，无数据）
@@ -91,6 +94,7 @@ private:
     QWidget* buildP5();
     QWidget* buildP6();
     QWidget* buildP7();
+    QWidget* buildProduction();  // Production record page
 
     // 渲染辅助
     void renderToolCells();
@@ -139,6 +143,12 @@ private:
     QList<QPushButton*> filterBtns_;
     QStackedWidget* paramStack_ = nullptr;
     QList<QPushButton*> paramNavBtns_;
+    QMap<QString, QLineEdit*> paramEdits_;   // key -> edit field
+    QList<QString> paramOrder_;              // display order of keys
+    // P7 config snapshot labels (refreshed by onConfigSnapshot)
+    QLabel* snapDevLabels_[4] = {nullptr,nullptr,nullptr,nullptr};
+    QLabel* snapVisLabels_[4] = {nullptr,nullptr,nullptr,nullptr};
+    QLabel* snapProcLabels_[4] = {nullptr,nullptr,nullptr,nullptr};
 
     // 录制模式
     QTimer* recTimer_ = nullptr;

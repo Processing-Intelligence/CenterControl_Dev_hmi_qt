@@ -33,7 +33,7 @@ void AppModel::setStep(int s) {
 void AppModel::setUnit(const QString& u) {
     if (unit == u) return;
     unit = u;
-    emit stepChanged();
+    emit unitChanged();
 }
 
 void AppModel::setLastEvent(const QString& e) {
@@ -44,9 +44,17 @@ void AppModel::setLastEvent(const QString& e) {
 
 /* ---------- RecipeModel ---------- */
 RecipeModel::RecipeModel(QObject* parent) : QObject(parent) {
-    names << "粗定位" << "精定位" << "打磨" << "切割" << "换刀";
-    datas << "--" << "100" << "260" << "180" << "3";
-    selStep = 2;
+    // Steps are populated by Controller on recipe.loaded / recipe.committed
+    // events, or by setCurrentFlow() when the user picks a recipe.
+    selStep = 0;
+}
+
+void RecipeModel::setSteps(const QStringList& n, const QStringList& d) {
+    names = n;
+    datas = d;
+    if (selStep >= names.size()) selStep = names.isEmpty() ? 0 : names.size() - 1;
+    emit listChanged();
+    emit selChanged(selStep);
 }
 
 void RecipeModel::refresh() { emit listChanged(); }
@@ -85,7 +93,23 @@ void RecipeModel::save(const QString& name, const QString& data) {
 }
 
 /* ---------- ToolRackModel ---------- */
-ToolRackModel::ToolRackModel(QObject* parent) : QObject(parent) { sel = -1; }
+ToolRackModel::ToolRackModel(QObject* parent) : QObject(parent) {
+    // Start empty; tool positions are driven by ToolChangeEvent.
+    for (int i = 0; i < 24; ++i) state[i] = Empty;
+    sel = -1;
+}
+
+void ToolRackModel::applyToolChanged(int toolPos, bool success) {
+    if (!success) return;
+    if (toolPos < 0 || toolPos >= 24) return;
+    // Mark the new position as "in" and clear the previous selection slot.
+    for (int i = 0; i < 24; ++i) {
+        if (i == toolPos) state[i] = In;
+    }
+    sel = toolPos;
+    emit changed();
+    emit selChanged(sel);
+}
 
 void ToolRackModel::setSel(int i) {
     if (i < 0 || i >= 24) return;
@@ -130,17 +154,16 @@ DeviceModel::DeviceModel(QObject* parent) : QObject(parent) {
     dev[1] = {"非夕 Rizon", "离线", "off", "IP: 192.168.1.20 · RDK"};
     dev[2] = {"线扫相机", "离线", "off", "IP: 192.168.2.30 · Srlink"};
     dev[3] = {"视觉相机", "未配置", "off", "IP: —"};
+    // NOTE: motor.telemetry subscription lives in Controller so that callbacks
+    // are marshalled onto the GUI thread before touching Model data.
+}
 
-    // MVC: subscribe to motor telemetry events from EventBus
-    wolif::event::EventBus::instance().subscribe<wolif::event::MotorTelemetryEvent>(
-        "motor.telemetry",
-        [this](const wolif::event::MotorTelemetryEvent& e) {
-            voltage = e.voltage;
-            current = e.current;
-            rpm = e.rpm;
-            temp = e.temp;
-            emit motorDataUpdated();
-        });
+void DeviceModel::applyTelemetry(double v, double c, double r, double t) {
+    voltage = v;
+    current = c;
+    rpm = r;
+    temp = t;
+    emit motorDataUpdated();
 }
 
 void DeviceModel::setDevState(int idx, const QString& state, const QString& cls) {

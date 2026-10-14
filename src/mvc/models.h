@@ -53,6 +53,7 @@ signals:
     void roleChanged();
     void runStateChanged();
     void stepChanged();
+    void unitChanged();
     void eventChanged();
 };
 
@@ -65,6 +66,9 @@ public:
     QStringList names;
     QStringList datas;
     int selStep = 0;
+
+    /// @brief Replace the step list after a recipe.loaded / recipe.committed event.
+    void setSteps(const QStringList& names, const QStringList& datas);
 
     void refresh();                 ///< 从 names/datas 重建列表（上移/下移/删除后）
     void setSel(int i);
@@ -86,7 +90,7 @@ public:
 
     explicit ToolRackModel(QObject* parent = nullptr);
 
-    int state[24] = {1,1,1,3,1,0,1,1,0,1,1,1, 1,1,1,0,1,0,1,1,1,0,1,1};
+    int state[24] = {};   // 0=Empty; populated by ToolChangeEvent
     int sel = -1;
 
     void setSel(int i);
@@ -94,6 +98,10 @@ public:
     void allIn();
     static QString stateName(int s);
     static QString zoneName(int idx);
+
+public slots:
+    /// @brief Apply a ToolChangeEvent: move current tool to new position.
+    void applyToolChanged(int toolPos, bool success);
 
 signals:
     void selChanged(int index);
@@ -119,6 +127,12 @@ public:
 
     void setDevState(int idx, const QString& state, const QString& cls);
     void setMotor(const QString& key, double v);
+    /// @brief Mark all devices as online (offline/stub mode).
+    void setAllOnline();
+
+public slots:
+    /// @brief Apply a telemetry snapshot. Always call on the GUI thread.
+    void applyTelemetry(double voltage, double current, double rpm, double temp);
 
 signals:
     void devChanged(int idx);
