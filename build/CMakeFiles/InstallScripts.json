@@ -1,7 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"/home/wolif_ae012/CenterControl/CenterControl/ui/hmi_qt/build/cmake_install.cmake"
-	],
-	"Parallel" : false
-}
