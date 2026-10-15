@@ -39,7 +39,7 @@ public:
     RunState runState = Idle;
     QString unit = "—";
     int step = 0;
-    int totalSteps = 7;
+    int totalSteps = 9;
     QString lastEvent = "待机就绪";
     QString errorCode = "0";
 

@@ -50,6 +50,8 @@ std::string unitIdToStepName(int id) {
         case 5: return "切割";
         case 6: return "换刀";
         case 7: return "刀检";
+        case 8: return "翻面";
+        case 9: return "完工";
         default: return "step_" + std::to_string(id);
     }
 }

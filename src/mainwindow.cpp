@@ -71,7 +71,7 @@ static void AutoAddProductionRecord(bool success, const std::string& process_nam
     rec.operator_name = "操作员";
     rec.success = success;
     rec.remark = success ? "工艺执行成功" : "工艺执行失败";
-    rec.process_sequence = nlohmann::ordered_json::array({"精定位", "粗定位", "旋转", "打磨", "切割", "换刀", "刀检"});
+    rec.process_sequence = nlohmann::ordered_json::array({"精定位", "粗定位", "旋转", "打磨", "切割", "换刀", "刀检", "翻面", "完工"});
     rec.total_duration_sec = 30;
     mgr.AddRecord(rec);
     std::cout << "[Production] Auto record added: " << process_name << " success=" << success << std::endl;
@@ -288,11 +288,13 @@ QWidget* MainWindow::buildP1() {
     auto* selRow = new QHBoxLayout;
     auto* recipeSel = new QComboBox;
     recipeSel->addItems({
-        "完整工艺流程（7 步）",
+        "完整工艺流程（9 步）",
         "打磨-单步",
         "切割-单步",
         "精定位-单步",
-        "换刀-单步"
+        "换刀-单步",
+        "翻面-单步",
+        "完工-单步"
     });
     auto* paramIn = new QLineEdit; paramIn->setPlaceholderText("参数值");
     paramIn->setProperty("class", "input");
@@ -318,7 +320,7 @@ QWidget* MainWindow::buildP1() {
     flowLayout_->setSpacing(8);
     ll->addWidget(flowWidget_);
     // Initial build: full process
-    rebuildFlowChart(QString("完整工艺流程（7 步）"));
+    rebuildFlowChart(QString("完整工艺流程（9 步）"));
     progress_ = new QProgressBar;
     progress_->setRange(0, app_->totalSteps);
     progress_->setValue(0);
@@ -1443,7 +1445,7 @@ void MainWindow::rebuildFlowChart(const QString& recipe) {
 
     // Determine which units to show
     QList<int> showIndices;
-    const char* unitNames[] = {"精定位", "粗定位", "旋转", "打磨", "切割", "换刀", "刀检"};
+    const char* unitNames[] = {"精定位", "粗定位", "旋转", "打磨", "切割", "换刀", "刀检", "翻面", "完工"};
 
     if (recipe.contains("打磨")) {
         showIndices = {3};  // only grind
@@ -1453,8 +1455,12 @@ void MainWindow::rebuildFlowChart(const QString& recipe) {
         showIndices = {0};  // only precision
     } else if (recipe.contains("换刀")) {
         showIndices = {5};  // only tool_change
+    } else if (recipe.contains("翻面")) {
+        showIndices = {7};  // only flip_workpiece
+    } else if (recipe.contains("完工")) {
+        showIndices = {8};  // only finish_workpiece
     } else {
-        showIndices = {0, 1, 2, 3, 4, 5, 6};  // full process
+        showIndices = {0, 1, 2, 3, 4, 5, 6, 7, 8};  // full process
     }
 
     // Add stretch on left to center
@@ -1576,8 +1582,8 @@ QWidget* MainWindow::buildProduction() {
             rec1.process_name = "完整工艺流程";
             rec1.operator_name = "雷少斌";
             rec1.success = true;
-            rec1.remark = "完整7步工艺执行成功，精度0.01mm";
-            rec1.process_sequence = nlohmann::ordered_json::array({"精定位", "粗定位", "旋转", "打磨", "切割", "换刀", "刀检"});
+            rec1.remark = "完整9步工艺执行成功，精度0.01mm";
+            rec1.process_sequence = nlohmann::ordered_json::array({"精定位", "粗定位", "旋转", "打磨", "切割", "换刀", "刀检", "翻面", "完工"});
             rec1.total_duration_sec = 45;
             mgr.AddRecord(rec1);
 
