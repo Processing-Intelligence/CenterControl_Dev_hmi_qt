@@ -12,11 +12,16 @@ find_package(Qt5 REQUIRED COMPONENTS Core Gui Widgets)
 add_library(hmi_library STATIC
     src/mainwindow.cpp
     src/trajectory_widget.cpp
+    src/profile_widget.cpp
     src/mvc/models.cpp
     src/mvc/controller.cpp
     src/Application/gui_application.cpp
     src/resources.qrc
 )
+
+# OpenCV + ONNX Runtime for vision headers included by gui_application.cpp
+find_package(OpenCV REQUIRED)
+set(ONNXRUNTIME_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/onnxruntime)
 
 target_include_directories(hmi_library PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -26,6 +31,8 @@ target_include_directories(hmi_library PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../../common/Event
     ${CMAKE_CURRENT_SOURCE_DIR}/../../common/Application
     ${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/include
+    ${OpenCV_INCLUDE_DIRS}
+    ${ONNXRUNTIME_ROOT}/include
 )
 
 target_link_libraries(hmi_library PUBLIC Qt5::Core Qt5::Gui Qt5::Widgets)

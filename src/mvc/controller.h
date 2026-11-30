@@ -30,7 +30,9 @@
 #include <QString>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "Event/events.h"
 #include "Event/event_bus.h"
@@ -47,6 +49,9 @@ class ToolRackModel;
 class DeviceModel;
 class TrajectoryModel;
 class LogModel;
+class CameraModel;
+class ProfileModel;
+struct Box;   ///< forward-declared (defined in models.h)
 
 /**
  * @brief Qt MVC Controller.
@@ -59,6 +64,7 @@ class Controller : public QObject {
 public:
     Controller(AppModel* app, RecipeModel* recipe, ToolRackModel* rack,
                DeviceModel* dev, TrajectoryModel* traj, LogModel* log,
+               CameraModel* cam, ProfileModel* profile,
                scheduler::Scheduler* scheduler = nullptr,
                QObject* parent = nullptr);
     ~Controller() override;
@@ -92,6 +98,20 @@ signals:
     void configSavedRequested(bool ok, const QString& message);
     /// @brief Forwarded to MainWindow for form population.
     void configSnapshotForwarded(const QString& json);
+    /// @brief Camera frame arrived on the bus (dispatcher thread).
+    void cameraFrameRequested(uint64_t seq, uint32_t width, uint32_t height,
+                              uint32_t pixelType, uint32_t stride,
+                              std::shared_ptr<const std::vector<uint8_t>> data);
+    /// @brief Detection result arrived on the bus (dispatcher thread).
+    void detectionRequested(const QVector<wolif::hmi::Box>& boxes,
+                            uint64_t frameSeq, float inferMs);
+    /// @brief Committed line-scan profile arrived on the bus (dispatcher thread).
+    void profileCommittedRequested(uint64_t version, uint64_t seq,
+                                   uint32_t width, double xPitch,
+                                   const QString& csvFile,
+                                   const QVector<int>& heights);
+    /// @brief Material-layer persistence failed (data is fine, CSV not written).
+    void profilePersistFailedRequested(const QString& csvFile, int errorCode);
 
 private slots:
     // GUI-thread handlers (connected with AutoConnection -> Queued when needed).
@@ -106,6 +126,19 @@ private slots:
     void onRecipeLoaded(const QString& name, int version);
     void onConfigSnapshot(const QString& json);
     void onConfigSaved(bool ok, const QString& message);
+    /// @brief GUI-thread handler: converts pixels and writes CameraModel cache.
+    void onCameraFrame(uint64_t seq, uint32_t width, uint32_t height,
+                       uint32_t pixelType, uint32_t stride,
+                       std::shared_ptr<const std::vector<uint8_t>> data);
+    /// @brief GUI-thread handler: writes detection boxes into CameraModel.
+    void onDetection(const QVector<wolif::hmi::Box>& boxes,
+                     uint64_t frameSeq, float inferMs);
+    /// @brief GUI-thread handler: writes committed profile into ProfileModel.
+    void onProfileCommitted(uint64_t version, uint64_t seq,
+                            uint32_t width, double xPitch,
+                            const QString& csvFile, const QVector<int>& heights);
+    /// @brief GUI-thread handler: log "data collected but CSV persist failed".
+    void onProfilePersistFailed(const QString& csvFile, int errorCode);
 
     // Offline shim timers.
     void heartbeat();
@@ -120,7 +153,10 @@ private:
     DeviceModel* dev_;
     TrajectoryModel* traj_;
     LogModel* log_;
+    CameraModel* cam_;
+    ProfileModel* profile_;
     std::shared_ptr<wolif::process::ProcessFlowBase> currentFlow_;
+    wolif::event::SubscriptionHandle sub_detection_;
 
     QTimer* heartbeatTimer_ = nullptr;
     QTimer* logTimer_ = nullptr;
@@ -143,6 +179,9 @@ private:
     wolif::event::SubscriptionHandle sub_recipe_;
     wolif::event::SubscriptionHandle sub_config_snap_;
     wolif::event::SubscriptionHandle sub_config_saved_;
+    wolif::event::SubscriptionHandle sub_cam_frame_;
+    wolif::event::SubscriptionHandle sub_profile_committed_;
+    wolif::event::SubscriptionHandle sub_profile_persist_failed_;
 };
 
 }  // namespace hmi

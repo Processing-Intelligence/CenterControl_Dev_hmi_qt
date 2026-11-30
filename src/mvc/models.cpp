@@ -5,6 +5,7 @@
 #include "models.h"
 
 #include <cmath>
+#include <iostream>
 
 namespace wolif {
 namespace hmi {
@@ -184,6 +185,44 @@ void DeviceModel::setMotor(const QString& key, double v) {
     emit motorChanged();
 }
 
+/* ---------- CameraModel ---------- */
+CameraModel::CameraModel(QObject* parent) : QObject(parent) {
+    fpsTimer_.start();
+}
+
+void CameraModel::setFrame(const QImage& img, uint64_t frameSeq, const QString& meta) {
+    frame = img;             // QImage 隐式共享：仅引用计数增减
+    seq = frameSeq;
+    info = meta;
+    hasFrame = true;
+    ++fpsCount_;
+    if (fpsTimer_.elapsed() >= 1000) {
+        fps = fpsCount_;
+        fpsCount_ = 0;
+        fpsTimer_.restart();
+    }
+    emit frameChanged();
+}
+
+void CameraModel::setBoxes(const QVector<Box>& boxes, uint64_t frameSeq, float inferMs) {
+    this->boxes = boxes;
+    boxCount = boxes.size();
+    inferenceMs = inferMs;
+    // Only repaint if we already have a frame; otherwise wait for next frame.
+    if (hasFrame) emit frameChanged();
+}
+
+void CameraModel::setBoxesThreadSafe(const QVector<Box>& boxes, float inferMs) {
+    QMutexLocker locker(&boxesMutex_);
+    this->boxes = boxes;
+    boxCount = boxes.size();
+    inferenceMs = inferMs;
+    locker.unlock();
+    // Schedule repaint on GUI thread. frameChanged() is a Qt signal,
+    // emit() from any thread is safe (auto-queues if receiver lives elsewhere).
+    if (hasFrame) emit frameChanged();
+}
+
 /* ---------- TrajectoryModel ---------- */
 TrajectoryModel::TrajectoryModel(QObject* parent) : QObject(parent) {
     names << "T-01 打磨A" << "T-02 切割B" << "T-03 打磨C";
@@ -215,6 +254,21 @@ void TrajectoryModel::rebuild(int i) {
                << QPointF(330, 170) << QPointF(380, 120) << QPointF(410, 170);
         colorName = "#D9822B";
     }
+}
+
+/* ---------- ProfileModel ---------- */
+ProfileModel::ProfileModel(QObject* parent) : QObject(parent) {}
+
+void ProfileModel::setProfile(uint64_t ver, uint64_t profileSeq, int w, double pitch,
+                              const QString& csv, const QVector<int>& heights) {
+    version = ver;
+    seq = profileSeq;
+    width = w;
+    xPitch = pitch;
+    csvFile = csv;
+    heightdata = heights;      // 原始高度，含 InvalidData（视图绘制时跳过无效点）
+    hasProfile = true;
+    emit profileChanged();
 }
 
 /* ---------- LogModel ---------- */

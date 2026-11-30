@@ -18,10 +18,13 @@
 #include <QObject>
 #include "Event/event_bus.h"
 #include "Event/events.h"
+#include <QElapsedTimer>
+#include <QImage>
 #include <QPointF>
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <QMutex>
 
 namespace wolif {
 namespace hmi {
@@ -141,6 +144,52 @@ signals:
     void motorDataUpdated();
 };
 
+// ============ CameraModel：相机帧缓存区 ============
+//
+// 职责：缓存最近一帧相机图像 + 帧元信息，不持有任何 Qt 控件。
+//   - Controller 订阅 "vision.frame" 广播，在 GUI 线程把帧写入本缓存
+//   - View 连接 frameChanged() 信号做局部重绘
+//   - QImage 隐式共享：写入与取用都只是引用计数增减，无大块内存拷贝
+struct Box {
+    float x = 0, y = 0, w = 0, h = 0;  ///< original-image coordinates
+    float score = 0;
+};
+
+
+class CameraModel : public QObject {
+    Q_OBJECT
+public:
+    explicit CameraModel(QObject* parent = nullptr);
+
+    QImage frame;           ///< 最近一帧（视图直接绘制）
+    uint64_t seq = 0;       ///< 帧序号
+    int fps = 0;            ///< 近 1 秒帧数（调试信息）
+    QString info;           ///< 如 "1280x1024 · Mono8 · #123"
+    bool hasFrame = false;  ///< 是否已收到至少一帧
+    QVector<Box> boxes;      ///< 最近一帧检测到的目标框（原图坐标）
+    float inferenceMs = 0.f; ///< 推理耗时（调试信息）
+    int boxCount = 0;        ///< 检测到的目标数
+
+public slots:
+    /// @brief 写入新帧（必须在 GUI 线程调用）。
+    void setFrame(const QImage& img, uint64_t frameSeq, const QString& meta);
+    /// @brief 写入目标检测结果（必须在 GUI 线程调用）。
+    void setBoxes(const QVector<Box>& boxes, uint64_t frameSeq, float inferMs);
+
+signals:
+    void frameChanged();
+
+public:
+    /// @brief Thread-safe way to set detection boxes from any thread.
+    ///        Locks a mutex, copies data, and schedules a repaint.
+    void setBoxesThreadSafe(const QVector<Box>& boxes, float inferMs);
+    mutable QMutex boxesMutex_;  ///< public for read-lock in view layer
+
+private:
+    QElapsedTimer fpsTimer_;
+    int fpsCount_ = 0;
+};
+
 // ============ TrajectoryModel：轨迹列表 ============
 class TrajectoryModel : public QObject {
     Q_OBJECT
@@ -157,6 +206,33 @@ public:
 
 signals:
     void selChanged(int index);
+};
+
+// ============ ProfileModel：线扫轮廓缓存 ============
+//
+// 职责：缓存最近一次「已提交」的线扫轮廓（CSV 已落盘 + COW 快照已切换），
+// 供波形视图绘制。Controller 订阅 "srlink.profile.committed" 广播后在本类
+// 写入；高度数据为原始值（含 InvalidData），视图绘制时自行跳过无效点。
+class ProfileModel : public QObject {
+    Q_OBJECT
+public:
+    explicit ProfileModel(QObject* parent = nullptr);
+
+    bool hasProfile = false;       ///< 是否已收到至少一版
+    uint64_t version = 0;          ///< 版控版本号
+    uint64_t seq = 0;              ///< 轮廓序号
+    int width = 0;                 ///< 列数
+    double xPitch = 0.0;           ///< 每行的间距 (mm/列)
+    QString csvFile;               ///< 落盘 CSV 路径
+    QVector<int> heightdata;       ///< 原始高度（含 InvalidData，不剔除）
+
+public slots:
+    /// @brief 写入新提交的轮廓（必须在 GUI 线程调用）。
+    void setProfile(uint64_t ver, uint64_t profileSeq, int w, double pitch,
+                    const QString& csv, const QVector<int>& heights);
+
+signals:
+    void profileChanged();
 };
 
 // ============ LogModel：日志流 ============

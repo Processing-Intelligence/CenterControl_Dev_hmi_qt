@@ -5,6 +5,8 @@
 #include "mainwindow.h"
 #include "Process/process_flow_factory.h"
 #include "Process/process_unit_factory.h"
+#include "Method/method_register.h"
+#include "Method/meta.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -17,15 +19,24 @@
 #include <QGroupBox>
 #include <QHeaderView>
 #include <QLineEdit>
+#include <QSpinBox>
 #include <QMessageBox>
+#include <QPainter>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTextEdit>
+#include <QTime>
 #include <QTimer>
 #include <iostream>
+#include <tuple>
 #include <unistd.h>
+#include <vector>
 #include <QComboBox>
 #include <QDebug>
 #include <QDir>
+#include <QDateTime>
+#include <QFile>
+#include <QTextStream>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
@@ -43,6 +54,7 @@
 #include <QTreeWidgetItem>
 #include <QMessageBox>
 #include <QInputDialog>
+#include <QStringList>
 
 #include <functional>
 #include "Event/events.h"
@@ -51,6 +63,7 @@
 #include "mvc/controller.h"
 #include "mvc/models.h"
 #include "trajectory_widget.h"
+#include "profile_widget.h"
 #include "Method/method_register.h"  // direct access, temporary
 #include "production_record.h"
 
@@ -78,18 +91,20 @@ static void AutoAddProductionRecord(bool success, const std::string& process_nam
 }
 
 namespace {
-const char* kNavItems[] = {"运行控制", "设备监控", "工艺编排", "刀库管理",
-                           "参数配置", "轨迹管理", "日志中心", "生产记录"};
+const char* kNavItems[] = {"运行控制", "相机测试", "设备监控", "工艺编排", "刀库管理",
+                           "参数配置", "轨迹管理", "日志中心", "生产记录", "线扫测试",
+                           "非夕测试"};
 // 工程师专属页索引
-const int kEngPages[] = {2, 4, 5, 6};
+const int kEngPages[] = {3, 5, 6, 7};
 }
 
 MainWindow::MainWindow(wolif::hmi::AppModel* app, wolif::hmi::RecipeModel* recipe,
                        wolif::hmi::ToolRackModel* rack, wolif::hmi::DeviceModel* dev,
                        wolif::hmi::TrajectoryModel* traj, wolif::hmi::LogModel* log,
+                       wolif::hmi::CameraModel* cam, wolif::hmi::ProfileModel* profile,
                        wolif::hmi::Controller* ctrl, QWidget* parent)
     : QMainWindow(parent), app_(app), recipe_(recipe), rack_(rack),
-      dev_(dev), traj_(traj), log_(log), ctrl_(ctrl) {
+      dev_(dev), traj_(traj), log_(log), cam_(cam), profile_(profile), ctrl_(ctrl) {
     // Initialize production record manager FIRST: subscribe to events before process starts
     std::cout << "[DEBUG] Initializing ProductionRecordManager..." << std::endl;
     wolif::production::ProductionRecordManager::instance();
@@ -110,13 +125,16 @@ MainWindow::MainWindow(wolif::hmi::AppModel* app, wolif::hmi::RecipeModel* recip
     main->addWidget(buildNav());
     stacked_ = new QStackedWidget;
     stacked_->addWidget(buildP1());  // 0
-    stacked_->addWidget(buildP2());  // 1
+    stacked_->addWidget(buildCameraPage());  // 1: Camera test
+    stacked_->addWidget(buildP2());  // 2
     stacked_->addWidget(buildP3());  // 2
     stacked_->addWidget(buildP4());  // 3
     stacked_->addWidget(buildP5());  // 4
     stacked_->addWidget(buildP6());  // 5
     stacked_->addWidget(buildP7());  // 6
     stacked_->addWidget(buildProduction());  // 7: Production records
+    stacked_->addWidget(buildSrlTestPage());  // 8: 线扫测试（SR7Link）
+    stacked_->addWidget(buildFlexivTestPage());  // 9: 非夕设备测试（Modbus）
     // 导航 → 页面切换（stacked_ 已创建，再 connect）
     connect(navList_, &QListWidget::currentRowChanged, stacked_,
             &QStackedWidget::setCurrentIndex);
@@ -171,6 +189,27 @@ MainWindow::MainWindow(wolif::hmi::AppModel* app, wolif::hmi::RecipeModel* recip
     onTrajChanged(traj_->sel);
     for (int i = 0; i < 6; ++i) onLogAppended(QString());
     onLogFilterChanged();
+
+    // 线扫/非夕测试：订阅驱动回发的响应事件。订阅回调跑在 EventBus dispatcher
+    // 线程，只 emit Qt 信号；槽在 GUI 线程回显（页面控件由 build 函数先创建）。
+    sub_srl_resp_ = i_Event_Bus.subscribe<wolif::event::SrlResponseEvent>(
+        wolif::event::SrlResponseEvent::kTopic,
+        [this](const wolif::event::SrlResponseEvent& e) {
+            emit srlResponseReceived(QString::fromStdString(e.action),
+                                     e.ok, e.rc,
+                                     QString::fromStdString(e.message));
+        });
+    sub_flexiv_resp_ = i_Event_Bus.subscribe<wolif::event::FlexivResponseEvent>(
+        wolif::event::FlexivResponseEvent::kTopic,
+        [this](const wolif::event::FlexivResponseEvent& e) {
+            emit flexivResponseReceived(QString::fromStdString(e.action),
+                                        e.ok, e.rc,
+                                        QString::fromStdString(e.message));
+        });
+    connect(this, &MainWindow::srlResponseReceived,
+            this, &MainWindow::onSrlResponse);
+    connect(this, &MainWindow::flexivResponseReceived,
+            this, &MainWindow::onFlexivResponse);
 }
 
 MainWindow::~MainWindow() = default;
@@ -423,17 +462,73 @@ QWidget* MainWindow::buildP1() {
     devTreeHint->setAlignment(Qt::AlignCenter);
     devLayout->addWidget(devTreeHint);
 
-    // Double click to run method
+    // Double click to run method（flexiv.* 真执行；其他方法保持占位提示）
     QObject::connect(devTree, &QTreeWidget::itemDoubleClicked, [](QTreeWidgetItem* item, int column) {
-        QString name = item->text(column);
-        if (item->childCount() == 0) {  // it's a method, not a device
-            bool ok;
-            QString val = QInputDialog::getText(nullptr, "执行方法",
-                name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
-            if (ok) {
-                QMessageBox::information(nullptr, "执行",
-                    "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
-            }
+        if (!item || item->childCount() != 0) return;  // it's a method, not a device
+        const QString name = item->text(column);
+        const QString full = item->parent()
+                                 ? (item->parent()->text(0).toLower() + "." + name)
+                                 : name;
+        using Reg = wolif::meta::MethodRegistry;
+        if (full == wolif::meta::kFlexivOpen) {
+            bool ok = false;
+            const QString v = QInputDialog::getText(
+                nullptr, "打开非夕连接", "ip,port（默认 192.168.2.100,502）:",
+                QLineEdit::Normal, "192.168.2.100,502", &ok);
+            if (!ok) return;
+            auto fn = Reg::instance().look_up<int(std::string, int)>(wolif::meta::kFlexivOpen);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.open.connection 未注册（设备离线？）"); return; }
+            const QStringList sp = v.split(',');
+            const int rc = fn(sp.value(0).toStdString(), sp.value(1).toInt());
+            QMessageBox::information(nullptr, "执行",
+                rc == 0 ? "✅ 连接成功" : QString("❌ 连接失败 rc=%1").arg(rc));
+            return;
+        }
+        if (full == wolif::meta::kFlexivClose) {
+            auto fn = Reg::instance().look_up<void()>(wolif::meta::kFlexivClose);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.close.connection 未注册"); return; }
+            fn();
+            QMessageBox::information(nullptr, "执行", "✅ 已关闭 Modbus 连接");
+            return;
+        }
+        if (full == wolif::meta::kFlexivMove) {
+            bool ok = false;
+            const QString v = QInputDialog::getText(
+                nullptr, "走点位", "P1x,P1y,P1z,P2x,P2y,P2z (mm, 逗号分隔):",
+                QLineEdit::Normal, "0,0,0,10,0,0", &ok);
+            if (!ok) return;
+            const QStringList sp = v.split(',');
+            if (sp.size() != 6) { QMessageBox::information(nullptr, "执行", "需要 6 个数值（P1x,P1y,P1z,P2x,P2y,P2z）"); return; }
+            std::vector<double> p1, p2;
+            for (int i = 0; i < 3; ++i) p1.push_back(sp[i].toDouble());
+            for (int i = 3; i < 6; ++i) p2.push_back(sp[i].toDouble());
+            auto fn = Reg::instance().look_up<int(const std::vector<double>&,
+                                                  const std::vector<double>&)>(
+                wolif::meta::kFlexivMove);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.move.robot 未注册"); return; }
+            const int rc = fn(p1, p2);
+            QMessageBox::information(nullptr, "执行",
+                rc == 0 ? "✅ 已下发目标点位（寄存器 144）"
+                        : QString("❌ 下发失败 rc=%1（-1=未连接 -2=参数错 -3=写寄存器失败）").arg(rc));
+            return;
+        }
+        if (full == wolif::meta::kFlexivReadPos) {
+            auto fn = Reg::instance().look_up<std::vector<double>()>(wolif::meta::kFlexivReadPos);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.read.position 未注册"); return; }
+            const auto pos = fn();
+            if (pos.size() < 3) { QMessageBox::information(nullptr, "执行", "❌ 读点位失败（未连接或读取失败）"); return; }
+            QMessageBox::information(nullptr, "执行",
+                QString("✅ 当前末端位置 x=%1  y=%2  z=%3 (mm)")
+                    .arg(pos[0], 0, 'f', 3).arg(pos[1], 0, 'f', 3).arg(pos[2], 0, 'f', 3));
+            return;
+        }
+        // 其他方法：原占位提示
+        bool ok;
+        QString val = QInputDialog::getText(nullptr, "执行方法",
+            name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
+        if (ok) {
+            QMessageBox::information(nullptr, "执行",
+                "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
         }
     });
 
@@ -512,6 +607,416 @@ QWidget* MainWindow::buildP1() {
 }
 
 /* ================= P2 设备监控 ================= */
+
+
+QWidget* MainWindow::buildCameraPage() {
+    auto* page = new QWidget;
+    auto* l = new QVBoxLayout(page);
+    l->setContentsMargins(24, 24, 24, 24);
+    l->setSpacing(16);
+
+    auto* title = new QLabel("相机测试（实时预览）");
+    title->setProperty("class", "card-title");
+    title->setStyleSheet("font-size: 18px; font-weight: 60px;");
+    l->addWidget(title);
+
+    auto* camCard = new QFrame;
+    camCard->setProperty("class", "card");
+    auto* camL = new QVBoxLayout(camCard);
+    camL->setSpacing(12);
+    camL->setContentsMargins(16, 16, 16, 16);
+
+    // 实时预览
+    camPreview_ = new QLabel;
+    camPreview_->setMinimumSize(640, 480);
+    camPreview_->setAlignment(Qt::AlignCenter);
+    camPreview_->setStyleSheet(
+        "background:#111111; color:#667; border:1px solid #333;"
+        " border-radius:6px; font-size:14px;");
+    camPreview_->setText("等待相机数据…");
+    camL->addWidget(camPreview_, 1);
+
+    camInfo_ = new QLabel("—");
+    camInfo_->setProperty("class", "stat-item");
+    camL->addWidget(camInfo_);
+
+    if (cam_) {
+        connect(cam_, &wolif::hmi::CameraModel::frameChanged,
+                this, &MainWindow::onCameraFrameChanged);
+    }
+
+    auto* btnCapture = new QPushButton("📷 拍照");
+    btnCapture->setFixedHeight(36);
+    auto* camResult = new QLabel("未拍照");
+    camResult->setProperty("class", "stat-item");
+    camResult->setWordWrap(true);
+    camL->addWidget(btnCapture);
+    camL->addWidget(camResult);
+
+    l->addWidget(camCard, 1);
+
+    connect(btnCapture, &QPushButton::clicked, this, [this, camResult] {
+        auto fn = wolif::meta::MethodRegistry::instance()
+                      .look_up<std::string()>("vision.capture");
+        if (!fn) {
+            camResult->setText("❌ vision.capture 未注册");
+            return;
+        }
+        std::string path = fn();
+        if (path.empty()) {
+            camResult->setText("❌ 拍照失败（见日志）");
+        } else {
+            camResult->setText(QString("✅ 已保存:\n") + QString::fromStdString(path));
+        }
+    });
+
+    return page;
+}
+
+/* ================= 线扫测试（SR7Link 在线线扫） ================= */
+
+QWidget* MainWindow::buildSrlTestPage() {
+    auto* page = new QWidget;
+    auto* l = new QVBoxLayout(page);
+    l->setContentsMargins(24, 24, 24, 24);
+    l->setSpacing(16);
+
+    auto* title = new QLabel("线扫测试（SR7Link 在线线扫）");
+    title->setProperty("class", "card-title");
+    title->setStyleSheet("font-size: 18px; font-weight: 60px;");
+    l->addWidget(title);
+
+    auto* card = new QFrame;
+    card->setProperty("class", "card");
+    auto* cl = new QVBoxLayout(card);
+    cl->setSpacing(12);
+    cl->setContentsMargins(16, 16, 16, 16);
+
+    // 参数：控制器 IP / MapCoeff / MapCoeffInit（默认深视 192.168.0.10）
+    auto* form = new QFormLayout;
+    auto* ipEdit = new QLineEdit("192.168.0.10");
+    auto* mcEdit = new QLineEdit("1.0");
+    auto* miEdit = new QLineEdit("0.0");
+    form->addRow("控制器 IP", ipEdit);
+    form->addRow("MapCoeff", mcEdit);
+    form->addRow("MapCoeffInit", miEdit);
+    auto* progEdit = new QSpinBox;
+    progEdit->setRange(0, 63);
+    progEdit->setValue(0);
+    form->addRow("配方号", progEdit);
+    cl->addLayout(form);
+
+    // 操作按钮
+    auto* btns = new QHBoxLayout;
+    btns->setSpacing(8);
+    auto* bOpen    = new QPushButton("连接");
+    auto* bStart   = new QPushButton("开始扫描");
+    auto* bMeasure = new QPushButton("测量");
+    auto* bSingle  = new QPushButton("单条测量");
+    auto* bSwitchProgram = new QPushButton("切换配方");
+    auto* bProbeProgram  = new QPushButton("探测配方");
+    auto* bStatus  = new QPushButton("状态");
+    auto* bStop    = new QPushButton("停止");
+    auto* bClose   = new QPushButton("断开");
+    for (auto* b : {bOpen, bStart, bMeasure, bSingle, bSwitchProgram, bProbeProgram, bStatus, bStop, bClose})
+        b->setFixedHeight(34);
+    btns->addWidget(bOpen);
+    btns->addWidget(bStart);
+    btns->addWidget(bMeasure);
+    btns->addWidget(bSingle);
+    btns->addWidget(bSwitchProgram);
+    btns->addWidget(bProbeProgram);
+    btns->addWidget(bStatus);
+    btns->addWidget(bStop);
+    btns->addWidget(bClose);
+    cl->addLayout(btns);
+
+    // 结果回显（srlink.resp 响应在 GUI 线程写入，见 onSrlResponse）
+    srlResult_ = new QTextEdit;
+    srlResult_->setReadOnly(true);
+    srlResult_->setMaximumHeight(280);
+    srlResult_->setPlaceholderText("操作结果…");
+    cl->addWidget(srlResult_, 1);
+    l->addWidget(card, 1);
+
+    // 前后端松耦合：按钮只把请求发布到事件总线（srlink.req），驱动订阅执行
+    // 后回发 srlink.resp → onSrlResponse() 回显。UI 不再直接查询 MethodRegistry。
+    connect(bOpen, &QPushButton::clicked, this, [ipEdit] {
+        wolif::event::SrlRequestEvent req;
+        req.action = "open";
+        req.ip = ipEdit->text().toStdString();
+        req.device_id = 0;
+        req.timeout_ms = 2000;
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kSrlReq, req);
+    });
+    connect(bStart, &QPushButton::clicked, this, [] {
+        wolif::event::SrlRequestEvent req;
+        req.action = "start";
+        req.device_id = 0;
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kSrlReq, req);
+    });
+    connect(bMeasure, &QPushButton::clicked, this, [ipEdit, mcEdit, miEdit] {
+        wolif::event::SrlRequestEvent req;
+        req.action = "measure";
+        req.ip = ipEdit->text().toStdString();
+        req.map_coeff = mcEdit->text().toDouble();
+        req.map_coeff_init = miEdit->text().toDouble();
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kSrlReq, req);
+    });
+    connect(bSingle, &QPushButton::clicked, this, [ipEdit, mcEdit, miEdit] {
+        wolif::event::SrlRequestEvent req;
+        req.action = "single";
+        req.ip = ipEdit->text().toStdString();
+        req.map_coeff = mcEdit->text().toDouble();
+        req.map_coeff_init = miEdit->text().toDouble();
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kSrlReq, req);
+    });
+    connect(bSwitchProgram, &QPushButton::clicked, this, [ipEdit, progEdit] {
+        wolif::event::SrlRequestEvent req;
+        req.action = "switch_program";
+        req.ip = ipEdit->text().toStdString();
+        req.program = progEdit->value();
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kSrlReq, req);
+    });
+    connect(bProbeProgram, &QPushButton::clicked, this, [ipEdit] {
+        wolif::event::SrlRequestEvent req;
+        req.action = "probe_program";
+        req.ip = ipEdit->text().toStdString();
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kSrlReq, req);
+    });
+    connect(bStatus, &QPushButton::clicked, this, [] {
+        wolif::event::SrlRequestEvent req;
+        req.action = "status";
+        req.device_id = 0;
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kSrlReq, req);
+    });
+    connect(bStop, &QPushButton::clicked, this, [] {
+        wolif::event::SrlRequestEvent req;
+        req.action = "stop";
+        req.device_id = 0;
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kSrlReq, req);
+    });
+    connect(bClose, &QPushButton::clicked, this, [] {
+        wolif::event::SrlRequestEvent req;
+        req.action = "close";
+        req.device_id = 0;
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kSrlReq, req);
+    });
+
+    // 采集轮廓波形（仿官方 EdgeImaging：黑底 + 黄色轮廓 + X/Z 刻度）
+    auto* profTitle = new QLabel("采集轮廓（传感头 A）");
+    profTitle->setProperty("class", "card-title");
+    cl->addWidget(profTitle);
+    srlProfileView_ = new wolif::hmi::ProfileWidget;
+    srlProfileView_->setMinimumHeight(300);
+    cl->addWidget(srlProfileView_, 1);
+    srlProfileInfo_ = new QLabel("等待单条测量提交（CSV 落盘后自动刷新）");
+    srlProfileInfo_->setProperty("class", "stat-item");
+    cl->addWidget(srlProfileInfo_);
+
+    if (profile_) {
+        connect(profile_, &wolif::hmi::ProfileModel::profileChanged,
+                this, &MainWindow::onProfileChanged);
+    }
+
+    return page;
+}
+
+/* ================= 非夕设备测试（Modbus：连接状态监控 · 走点位 · 读点位） ================= */
+
+QWidget* MainWindow::buildFlexivTestPage() {
+    auto* page = new QWidget;
+    auto* l = new QVBoxLayout(page);
+    l->setContentsMargins(24, 24, 24, 24);
+    l->setSpacing(16);
+
+    auto* title = new QLabel("非夕设备测试（Modbus TCP）");
+    title->setProperty("class", "card-title");
+    title->setStyleSheet("font-size: 18px; font-weight: 60px;");
+    l->addWidget(title);
+
+    auto* card = new QFrame;
+    card->setProperty("class", "card");
+    auto* cl = new QVBoxLayout(card);
+    cl->setSpacing(12);
+    cl->setContentsMargins(16, 16, 16, 16);
+
+    // 连接参数（WSL 内程序连不到机器人直连网段，走 Windows 端口转发：
+    // 192.168.2.88:1502 → 机器人 192.168.2.100:502。此配置为现场可用链路。）
+    auto* form = new QFormLayout;
+    auto* ipEdit = new QLineEdit("192.168.2.88");
+    auto* portEdit = new QLineEdit("1502");
+    form->addRow("机器人 IP", ipEdit);
+    form->addRow("Modbus 端口", portEdit);
+    cl->addLayout(form);
+
+    // 连接状态监控栏（去掉"打开连接"按钮：页面加载自动连接 + QTimer 轮询 check）
+    auto* connRow = new QHBoxLayout;
+    auto* connLbl = new QLabel("连接状态：");
+    flexivConnState_ = new QLabel("● 检测中…");
+    flexivConnState_->setProperty("connected", false);
+    flexivConnState_->setStyleSheet("color:#999;font-weight:600;");
+    connRow->addWidget(connLbl);
+    connRow->addWidget(flexivConnState_);
+    connRow->addStretch();
+    cl->addLayout(connRow);
+
+    // 走点位参数：P1(x,y,z) P2(x,y,z)，单位 mm（写寄存器 144 起 12 个）
+    auto* pform = new QFormLayout;
+    auto mk3 = [](QLineEdit*& a, QLineEdit*& b, QLineEdit*& c) {
+        auto* row = new QWidget;
+        auto* hl = new QHBoxLayout(row);
+        hl->setContentsMargins(0, 0, 0, 0);
+        a = new QLineEdit("0"); b = new QLineEdit("0"); c = new QLineEdit("0");
+        for (auto* e : {a, b, c}) e->setFixedWidth(90);
+        hl->addWidget(a); hl->addWidget(new QLabel(",")); hl->addWidget(b);
+        hl->addWidget(new QLabel(",")); hl->addWidget(c);
+        hl->addStretch();
+        return row;
+    };
+    QLineEdit *p1x = nullptr, *p1y = nullptr, *p1z = nullptr;
+    QLineEdit *p2x = nullptr, *p2y = nullptr, *p2z = nullptr;
+    pform->addRow("目标点 P1 (mm)", mk3(p1x, p1y, p1z));
+    pform->addRow("目标点 P2 (mm)", mk3(p2x, p2y, p2z));
+    cl->addLayout(pform);
+
+    // 操作按钮（无"打开连接"：自动连接 + 状态监控；操作前未连接自动重连）
+    auto* btns = new QHBoxLayout;
+    btns->setSpacing(8);
+    auto* bClose = new QPushButton("关闭连接");
+    auto* bMove  = new QPushButton("走点位（下发 144）");
+    auto* bRead  = new QPushButton("读点位（84~89）");
+    for (auto* b : {bClose, bMove, bRead}) b->setFixedHeight(34);
+    btns->addWidget(bClose);
+    btns->addWidget(bMove);
+    btns->addWidget(bRead);
+    cl->addLayout(btns);
+
+    // 结果回显（flexiv.resp 响应在 GUI 线程写入，见 onFlexivResponse）
+    flexivResult_ = new QTextEdit;
+    flexivResult_->setReadOnly(true);
+    flexivResult_->setMaximumHeight(280);
+    flexivResult_->setPlaceholderText("操作结果…");
+    cl->addWidget(flexivResult_, 1);
+    l->addWidget(card, 1);
+
+    // 连接保障：已连接返回 true；否则用当前 IP/端口自动 open（与设备方法树一致的同步调用）
+    auto ensureFlexiv = [ipEdit, portEdit](QString& err) -> bool {
+        using Reg = wolif::meta::MethodRegistry;
+        auto checkFn = Reg::instance().look_up<int()>(wolif::meta::kFlexivCheck);
+        if (checkFn && checkFn() == 0) return true;
+        auto openFn = Reg::instance().look_up<int(std::string, int)>(wolif::meta::kFlexivOpen);
+        if (!openFn) { err = "flexiv.open.connection 未注册（设备离线？）"; return false; }
+        const int rc = openFn(ipEdit->text().toStdString(), portEdit->text().toInt());
+        if (rc != 0) { err = "自动连接失败 rc=" + QString::number(rc); return false; }
+        return true;
+    };
+
+    // 连接状态监控：每 2s 只发 check 探测并显示状态，不自动连接、不自动重连。
+    // （启动不自动连接：避免启动即触发 modbus_connect 断点暂停导致界面不显示；
+    //   连接由走点位/读点位前的 ensureFlexiv 按需建立；OpenModbus 每次 open 都会先断开旧连接，
+    //   循环自动 open 会把刚建立的连接打断，故轮询只检测状态，不做任何自动 open。）
+    auto* connTimer = new QTimer(page);
+    connTimer->setInterval(2000);
+    QObject::connect(connTimer, &QTimer::timeout, this, [] {
+        wolif::event::FlexivRequestEvent req;
+        req.action = "check";
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kFlexivReq, req);
+    });
+    connTimer->start();
+
+    connect(bClose, &QPushButton::clicked, this, [] {
+        wolif::event::FlexivRequestEvent req;
+        req.action = "close";
+        wolif::event::EventBus::instance().publish(wolif::event::topic::kFlexivReq, req);
+    });
+    connect(bMove, &QPushButton::clicked, this,
+            [this, ensureFlexiv, p1x, p1y, p1z, p2x, p2y, p2z] {
+        QString err;
+        if (!ensureFlexiv(err)) {
+            if (flexivResult_) flexivResult_->append(QTime::currentTime().toString("HH:mm:ss") + "  ❌ " + err);
+            return;
+        }
+        using Reg = wolif::meta::MethodRegistry;
+        auto fn = Reg::instance().look_up<int(const std::vector<double>&,
+                                              const std::vector<double>&)>(
+            wolif::meta::kFlexivMove);
+        if (!fn) {
+            if (flexivResult_) flexivResult_->append(QTime::currentTime().toString("HH:mm:ss") + "  ❌ flexiv.move.robot 未注册");
+            return;
+        }
+        std::vector<double> p1 = {p1x->text().toDouble(), p1y->text().toDouble(), p1z->text().toDouble()};
+        std::vector<double> p2 = {p2x->text().toDouble(), p2y->text().toDouble(), p2z->text().toDouble()};
+        const int rc = fn(p1, p2);
+        if (flexivResult_) flexivResult_->append(QTime::currentTime().toString("HH:mm:ss") + "  " +
+            (rc == 0 ? "✅ 已下发目标点位（寄存器 144）" :
+                       "❌ 下发失败 rc=" + QString::number(rc) + "（-1=未连接 -2=参数错 -3=写寄存器失败）"));
+    });
+    connect(bRead, &QPushButton::clicked, this, [this, ensureFlexiv] {
+        QString err;
+        if (!ensureFlexiv(err)) {
+            if (flexivResult_) flexivResult_->append(QTime::currentTime().toString("HH:mm:ss") + "  ❌ " + err);
+            return;
+        }
+        using Reg = wolif::meta::MethodRegistry;
+        auto fn = Reg::instance().look_up<std::vector<double>()>(wolif::meta::kFlexivReadPos);
+        if (!fn) {
+            if (flexivResult_) flexivResult_->append(QTime::currentTime().toString("HH:mm:ss") + "  ❌ flexiv.read.position 未注册");
+            return;
+        }
+        auto pos = fn();
+        if (pos.size() < 3) {
+            if (flexivResult_) flexivResult_->append(QTime::currentTime().toString("HH:mm:ss") + "  ❌ 读点位失败（未连接或读取失败）");
+            return;
+        }
+        // 按时间戳存 xyz 到 csv：flexiv_pos_<点击时刻>.csv，第一列 x 第二列 y 第三列 z
+        const QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+        const QString csvPath = QString("flexiv_pos_%1.csv").arg(ts);
+        QFile f(csvPath);
+        const bool existed = f.exists();
+        if (f.open(QIODevice::Append | QIODevice::Text)) {
+            QTextStream out(&f);
+            if (!existed) out << "x,y,z\n";   // 表头：第一列 x 第二列 y 第三列 z
+            out << QString::number(pos[0], 'f', 3) << ","
+                << QString::number(pos[1], 'f', 3) << ","
+                << QString::number(pos[2], 'f', 3) << "\n";
+            f.close();
+        }
+        if (flexivResult_) flexivResult_->append(QTime::currentTime().toString("HH:mm:ss") + "  ✅ 当前末端位置 x=" +
+            QString::number(pos[0], 'f', 3) + " mm  y=" + QString::number(pos[1], 'f', 3) +
+            " mm  z=" + QString::number(pos[2], 'f', 3) + " mm  已存 " + csvPath);
+    });
+
+    return page;
+}
+
+/* ================= 线扫/非夕测试：事件总线响应回显（GUI 线程） ================= */
+
+void MainWindow::onSrlResponse(const QString& action, bool ok, int rc,
+                               const QString& message) {
+    Q_UNUSED(action);
+    if (!srlResult_) return;
+    srlResult_->append(QTime::currentTime().toString("HH:mm:ss") + "  " +
+                       (ok ? QString("✅ ") : QString("❌ rc=%1 ").arg(rc)) + message);
+}
+
+void MainWindow::onFlexivResponse(const QString& action, bool ok, int rc,
+                                  const QString& message) {
+    // 连接状态监控：check / open / close 同步更新状态栏
+    if (action == "check" || action == "open" || action == "close") {
+        if (flexivConnState_) {
+            const bool connected = (action != "close") && ok;
+            flexivConnState_->setProperty("connected", connected);
+            flexivConnState_->setText(connected ? "● 已连接" : "● 未连接");
+            flexivConnState_->setStyleSheet(connected ? "color:#22A06B;font-weight:600;"
+                                                      : "color:#D64541;font-weight:600;");
+        }
+        if (action == "check") return;   // 轮询结果只更新状态栏，不刷操作日志
+    }
+    if (!flexivResult_) return;
+    flexivResult_->append(QTime::currentTime().toString("HH:mm:ss") + "  " +
+                          (ok ? QString("✅ ") : QString("❌ rc=%1 ").arg(rc)) + message);
+}
 
 QWidget* MainWindow::buildP2() {
     auto* page = new QWidget;
@@ -726,17 +1231,73 @@ QWidget* MainWindow::buildP3() {
     devTreeHint->setAlignment(Qt::AlignCenter);
     devLayout->addWidget(devTreeHint);
 
-    // Double click to run method
+    // Double click to run method（flexiv.* 真执行；其他方法保持占位提示）
     QObject::connect(devTree, &QTreeWidget::itemDoubleClicked, [](QTreeWidgetItem* item, int column) {
-        QString name = item->text(column);
-        if (item->childCount() == 0) {  // it's a method, not a device
-            bool ok;
-            QString val = QInputDialog::getText(nullptr, "执行方法",
-                name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
-            if (ok) {
-                QMessageBox::information(nullptr, "执行",
-                    "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
-            }
+        if (!item || item->childCount() != 0) return;  // it's a method, not a device
+        const QString name = item->text(column);
+        const QString full = item->parent()
+                                 ? (item->parent()->text(0).toLower() + "." + name)
+                                 : name;
+        using Reg = wolif::meta::MethodRegistry;
+        if (full == wolif::meta::kFlexivOpen) {
+            bool ok = false;
+            const QString v = QInputDialog::getText(
+                nullptr, "打开非夕连接", "ip,port（默认 192.168.2.100,502）:",
+                QLineEdit::Normal, "192.168.2.100,502", &ok);
+            if (!ok) return;
+            auto fn = Reg::instance().look_up<int(std::string, int)>(wolif::meta::kFlexivOpen);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.open.connection 未注册（设备离线？）"); return; }
+            const QStringList sp = v.split(',');
+            const int rc = fn(sp.value(0).toStdString(), sp.value(1).toInt());
+            QMessageBox::information(nullptr, "执行",
+                rc == 0 ? "✅ 连接成功" : QString("❌ 连接失败 rc=%1").arg(rc));
+            return;
+        }
+        if (full == wolif::meta::kFlexivClose) {
+            auto fn = Reg::instance().look_up<void()>(wolif::meta::kFlexivClose);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.close.connection 未注册"); return; }
+            fn();
+            QMessageBox::information(nullptr, "执行", "✅ 已关闭 Modbus 连接");
+            return;
+        }
+        if (full == wolif::meta::kFlexivMove) {
+            bool ok = false;
+            const QString v = QInputDialog::getText(
+                nullptr, "走点位", "P1x,P1y,P1z,P2x,P2y,P2z (mm, 逗号分隔):",
+                QLineEdit::Normal, "0,0,0,10,0,0", &ok);
+            if (!ok) return;
+            const QStringList sp = v.split(',');
+            if (sp.size() != 6) { QMessageBox::information(nullptr, "执行", "需要 6 个数值（P1x,P1y,P1z,P2x,P2y,P2z）"); return; }
+            std::vector<double> p1, p2;
+            for (int i = 0; i < 3; ++i) p1.push_back(sp[i].toDouble());
+            for (int i = 3; i < 6; ++i) p2.push_back(sp[i].toDouble());
+            auto fn = Reg::instance().look_up<int(const std::vector<double>&,
+                                                  const std::vector<double>&)>(
+                wolif::meta::kFlexivMove);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.move.robot 未注册"); return; }
+            const int rc = fn(p1, p2);
+            QMessageBox::information(nullptr, "执行",
+                rc == 0 ? "✅ 已下发目标点位（寄存器 144）"
+                        : QString("❌ 下发失败 rc=%1（-1=未连接 -2=参数错 -3=写寄存器失败）").arg(rc));
+            return;
+        }
+        if (full == wolif::meta::kFlexivReadPos) {
+            auto fn = Reg::instance().look_up<std::vector<double>()>(wolif::meta::kFlexivReadPos);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.read.position 未注册"); return; }
+            const auto pos = fn();
+            if (pos.size() < 3) { QMessageBox::information(nullptr, "执行", "❌ 读点位失败（未连接或读取失败）"); return; }
+            QMessageBox::information(nullptr, "执行",
+                QString("✅ 当前末端位置 x=%1  y=%2  z=%3 (mm)")
+                    .arg(pos[0], 0, 'f', 3).arg(pos[1], 0, 'f', 3).arg(pos[2], 0, 'f', 3));
+            return;
+        }
+        // 其他方法：原占位提示
+        bool ok;
+        QString val = QInputDialog::getText(nullptr, "执行方法",
+            name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
+        if (ok) {
+            QMessageBox::information(nullptr, "执行",
+                "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
         }
     });
 
@@ -919,17 +1480,73 @@ QWidget* MainWindow::buildP4() {
     devTreeHint->setAlignment(Qt::AlignCenter);
     devLayout->addWidget(devTreeHint);
 
-    // Double click to run method
+    // Double click to run method（flexiv.* 真执行；其他方法保持占位提示）
     QObject::connect(devTree, &QTreeWidget::itemDoubleClicked, [](QTreeWidgetItem* item, int column) {
-        QString name = item->text(column);
-        if (item->childCount() == 0) {  // it's a method, not a device
-            bool ok;
-            QString val = QInputDialog::getText(nullptr, "执行方法",
-                name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
-            if (ok) {
-                QMessageBox::information(nullptr, "执行",
-                    "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
-            }
+        if (!item || item->childCount() != 0) return;  // it's a method, not a device
+        const QString name = item->text(column);
+        const QString full = item->parent()
+                                 ? (item->parent()->text(0).toLower() + "." + name)
+                                 : name;
+        using Reg = wolif::meta::MethodRegistry;
+        if (full == wolif::meta::kFlexivOpen) {
+            bool ok = false;
+            const QString v = QInputDialog::getText(
+                nullptr, "打开非夕连接", "ip,port（默认 192.168.2.100,502）:",
+                QLineEdit::Normal, "192.168.2.100,502", &ok);
+            if (!ok) return;
+            auto fn = Reg::instance().look_up<int(std::string, int)>(wolif::meta::kFlexivOpen);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.open.connection 未注册（设备离线？）"); return; }
+            const QStringList sp = v.split(',');
+            const int rc = fn(sp.value(0).toStdString(), sp.value(1).toInt());
+            QMessageBox::information(nullptr, "执行",
+                rc == 0 ? "✅ 连接成功" : QString("❌ 连接失败 rc=%1").arg(rc));
+            return;
+        }
+        if (full == wolif::meta::kFlexivClose) {
+            auto fn = Reg::instance().look_up<void()>(wolif::meta::kFlexivClose);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.close.connection 未注册"); return; }
+            fn();
+            QMessageBox::information(nullptr, "执行", "✅ 已关闭 Modbus 连接");
+            return;
+        }
+        if (full == wolif::meta::kFlexivMove) {
+            bool ok = false;
+            const QString v = QInputDialog::getText(
+                nullptr, "走点位", "P1x,P1y,P1z,P2x,P2y,P2z (mm, 逗号分隔):",
+                QLineEdit::Normal, "0,0,0,10,0,0", &ok);
+            if (!ok) return;
+            const QStringList sp = v.split(',');
+            if (sp.size() != 6) { QMessageBox::information(nullptr, "执行", "需要 6 个数值（P1x,P1y,P1z,P2x,P2y,P2z）"); return; }
+            std::vector<double> p1, p2;
+            for (int i = 0; i < 3; ++i) p1.push_back(sp[i].toDouble());
+            for (int i = 3; i < 6; ++i) p2.push_back(sp[i].toDouble());
+            auto fn = Reg::instance().look_up<int(const std::vector<double>&,
+                                                  const std::vector<double>&)>(
+                wolif::meta::kFlexivMove);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.move.robot 未注册"); return; }
+            const int rc = fn(p1, p2);
+            QMessageBox::information(nullptr, "执行",
+                rc == 0 ? "✅ 已下发目标点位（寄存器 144）"
+                        : QString("❌ 下发失败 rc=%1（-1=未连接 -2=参数错 -3=写寄存器失败）").arg(rc));
+            return;
+        }
+        if (full == wolif::meta::kFlexivReadPos) {
+            auto fn = Reg::instance().look_up<std::vector<double>()>(wolif::meta::kFlexivReadPos);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.read.position 未注册"); return; }
+            const auto pos = fn();
+            if (pos.size() < 3) { QMessageBox::information(nullptr, "执行", "❌ 读点位失败（未连接或读取失败）"); return; }
+            QMessageBox::information(nullptr, "执行",
+                QString("✅ 当前末端位置 x=%1  y=%2  z=%3 (mm)")
+                    .arg(pos[0], 0, 'f', 3).arg(pos[1], 0, 'f', 3).arg(pos[2], 0, 'f', 3));
+            return;
+        }
+        // 其他方法：原占位提示
+        bool ok;
+        QString val = QInputDialog::getText(nullptr, "执行方法",
+            name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
+        if (ok) {
+            QMessageBox::information(nullptr, "执行",
+                "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
         }
     });
 
@@ -1221,17 +1838,73 @@ QWidget* MainWindow::buildP6() {
     devTreeHint->setAlignment(Qt::AlignCenter);
     devLayout->addWidget(devTreeHint);
 
-    // Double click to run method
+    // Double click to run method（flexiv.* 真执行；其他方法保持占位提示）
     QObject::connect(devTree, &QTreeWidget::itemDoubleClicked, [](QTreeWidgetItem* item, int column) {
-        QString name = item->text(column);
-        if (item->childCount() == 0) {  // it's a method, not a device
-            bool ok;
-            QString val = QInputDialog::getText(nullptr, "执行方法",
-                name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
-            if (ok) {
-                QMessageBox::information(nullptr, "执行",
-                    "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
-            }
+        if (!item || item->childCount() != 0) return;  // it's a method, not a device
+        const QString name = item->text(column);
+        const QString full = item->parent()
+                                 ? (item->parent()->text(0).toLower() + "." + name)
+                                 : name;
+        using Reg = wolif::meta::MethodRegistry;
+        if (full == wolif::meta::kFlexivOpen) {
+            bool ok = false;
+            const QString v = QInputDialog::getText(
+                nullptr, "打开非夕连接", "ip,port（默认 192.168.2.100,502）:",
+                QLineEdit::Normal, "192.168.2.100,502", &ok);
+            if (!ok) return;
+            auto fn = Reg::instance().look_up<int(std::string, int)>(wolif::meta::kFlexivOpen);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.open.connection 未注册（设备离线？）"); return; }
+            const QStringList sp = v.split(',');
+            const int rc = fn(sp.value(0).toStdString(), sp.value(1).toInt());
+            QMessageBox::information(nullptr, "执行",
+                rc == 0 ? "✅ 连接成功" : QString("❌ 连接失败 rc=%1").arg(rc));
+            return;
+        }
+        if (full == wolif::meta::kFlexivClose) {
+            auto fn = Reg::instance().look_up<void()>(wolif::meta::kFlexivClose);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.close.connection 未注册"); return; }
+            fn();
+            QMessageBox::information(nullptr, "执行", "✅ 已关闭 Modbus 连接");
+            return;
+        }
+        if (full == wolif::meta::kFlexivMove) {
+            bool ok = false;
+            const QString v = QInputDialog::getText(
+                nullptr, "走点位", "P1x,P1y,P1z,P2x,P2y,P2z (mm, 逗号分隔):",
+                QLineEdit::Normal, "0,0,0,10,0,0", &ok);
+            if (!ok) return;
+            const QStringList sp = v.split(',');
+            if (sp.size() != 6) { QMessageBox::information(nullptr, "执行", "需要 6 个数值（P1x,P1y,P1z,P2x,P2y,P2z）"); return; }
+            std::vector<double> p1, p2;
+            for (int i = 0; i < 3; ++i) p1.push_back(sp[i].toDouble());
+            for (int i = 3; i < 6; ++i) p2.push_back(sp[i].toDouble());
+            auto fn = Reg::instance().look_up<int(const std::vector<double>&,
+                                                  const std::vector<double>&)>(
+                wolif::meta::kFlexivMove);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.move.robot 未注册"); return; }
+            const int rc = fn(p1, p2);
+            QMessageBox::information(nullptr, "执行",
+                rc == 0 ? "✅ 已下发目标点位（寄存器 144）"
+                        : QString("❌ 下发失败 rc=%1（-1=未连接 -2=参数错 -3=写寄存器失败）").arg(rc));
+            return;
+        }
+        if (full == wolif::meta::kFlexivReadPos) {
+            auto fn = Reg::instance().look_up<std::vector<double>()>(wolif::meta::kFlexivReadPos);
+            if (!fn) { QMessageBox::information(nullptr, "执行", "flexiv.read.position 未注册"); return; }
+            const auto pos = fn();
+            if (pos.size() < 3) { QMessageBox::information(nullptr, "执行", "❌ 读点位失败（未连接或读取失败）"); return; }
+            QMessageBox::information(nullptr, "执行",
+                QString("✅ 当前末端位置 x=%1  y=%2  z=%3 (mm)")
+                    .arg(pos[0], 0, 'f', 3).arg(pos[1], 0, 'f', 3).arg(pos[2], 0, 'f', 3));
+            return;
+        }
+        // 其他方法：原占位提示
+        bool ok;
+        QString val = QInputDialog::getText(nullptr, "执行方法",
+            name + " (输入参数值):", QLineEdit::Normal, "0", &ok);
+        if (ok) {
+            QMessageBox::information(nullptr, "执行",
+                "调用: " + name + "(" + val + ")\n(stub 模式下模拟成功)");
         }
     });
 
@@ -1488,6 +2161,71 @@ void MainWindow::rebuildFlowChart(const QString& recipe) {
     flowLayout_->addStretch();
 }
 
+void MainWindow::onCameraFrameChanged() {
+    if (!cam_ || !camPreview_ || !cam_->hasFrame) return;
+    const QImage& f = cam_->frame;
+
+    // Compute scaled pixmap size (same logic as QLabel::scaled with KeepAspectRatio)
+    const QSize avail = camPreview_->size();
+    QSize scaled = f.size().scaled(avail, Qt::KeepAspectRatio);
+
+    QPixmap pm = QPixmap::fromImage(f).scaled(scaled,
+                                             Qt::KeepAspectRatio,
+                                             Qt::SmoothTransformation);
+
+    // Overlay detection boxes on the pixmap. Coordinates are in original image
+    // space; scale them to the displayed pixmap space.
+    QVector<wolif::hmi::Box> boxesCopy;
+    {
+        QMutexLocker locker(&cam_->boxesMutex_);
+        boxesCopy = cam_->boxes;
+    }
+    if (!boxesCopy.isEmpty() && !pm.isNull()) {
+        QPainter painter(&pm);
+        painter.setPen(QPen(QColor(0, 255, 100), 2));
+        const float sx = (float)pm.width()  / (float)f.width();
+        const float sy = (float)pm.height() / (float)f.height();
+        for (const auto& r : boxesCopy) {
+            QRectF rect(r.x * sx, r.y * sy, r.w * sx, r.h * sy);
+            painter.drawRect(rect);
+            // Draw score label above the box
+            painter.setPen(QPen(QColor(0, 255, 100), 1));
+            painter.drawText(rect.adjusted(2, -14, 2, -14),
+                             QString::number(r.score, 'f', 2));
+            painter.setPen(QPen(QColor(0, 255, 100), 2));
+        }
+        painter.end();
+    }
+
+    camPreview_->setPixmap(pm);
+
+    // Info line: resolution · fps · detection count · inference ms
+    QString infoLine = QString("%1 · %2 fps").arg(cam_->info).arg(cam_->fps);
+    if (cam_->boxCount > 0 || cam_->inferenceMs > 0.f) {
+        infoLine += QString(" · 目标:%1 · 推理:%2ms")
+                        .arg(cam_->boxCount)
+                        .arg(cam_->inferenceMs, 0, 'f', 1);
+    }
+    camInfo_->setText(infoLine);
+}
+
+void MainWindow::onProfileChanged() {
+    if (!profile_ || !srlProfileView_) return;
+    srlProfileView_->setProfile(profile_->version, profile_->seq, profile_->width,
+                                profile_->xPitch, profile_->csvFile,
+                                profile_->heightdata);
+    if (srlProfileInfo_) {
+        srlProfileInfo_->setText(
+            QString("已提交 v%1 · seq%2 · %3 列 · 间距 %4 mm/点 · %5")
+                .arg(profile_->version)
+                .arg(profile_->seq)
+                .arg(profile_->width)
+                .arg(profile_->xPitch, 0, 'f', 4)
+                .arg(profile_->csvFile.isEmpty() ? QString("（CSV 未落盘）")
+                                                 : profile_->csvFile));
+    }
+}
+
 void MainWindow::onLogAppended(const QString& line) {
     if (line.isEmpty()) {
         // 初始种子
@@ -1575,43 +2313,43 @@ QWidget* MainWindow::buildProduction() {
         auto& mgr = wolif::production::ProductionRecordManager::instance();
         if (mgr.GetAllRecords().empty()) {
             // Demo 1: successful full process
-            wolif::production::ProductionRecord rec1;
-            rec1.input_time = "2026-10-14 10:15:23";
-            rec1.finish_time = "2026-10-14 10:16:08";
-            rec1.part_no = "WORKPIECE-20261014-001";
-            rec1.process_name = "完整工艺流程";
-            rec1.operator_name = "雷少斌";
-            rec1.success = true;
-            rec1.remark = "完整9步工艺执行成功，精度0.01mm";
-            rec1.process_sequence = nlohmann::ordered_json::array({"精定位", "粗定位", "旋转", "打磨", "切割", "换刀", "刀检", "翻面", "完工"});
-            rec1.total_duration_sec = 45;
-            mgr.AddRecord(rec1);
+            // wolif::production::ProductionRecord rec1;
+            // rec1.input_time = "2026-10-14 10:15:23";
+            // rec1.finish_time = "2026-10-14 10:16:08";
+            // rec1.part_no = "WORKPIECE-20261014-001";
+            // rec1.process_name = "完整工艺流程";
+            // rec1.operator_name = "雷少斌";
+            // rec1.success = true;
+            // rec1.remark = "完整9步工艺执行成功，精度0.01mm";
+            // rec1.process_sequence = nlohmann::ordered_json::array({"精定位", "粗定位", "旋转", "打磨", "切割", "换刀", "刀检", "翻面", "完工"});
+            // rec1.total_duration_sec = 45;
+            // mgr.AddRecord(rec1);
 
-            // Demo 2: successful grind only
-            wolif::production::ProductionRecord rec2;
-            rec2.input_time = "2026-10-14 10:05:11";
-            rec2.finish_time = "2026-10-14 10:05:38";
-            rec2.part_no = "WORKPIECE-20261014-002";
-            rec2.process_name = "打磨 (grind)";
-            rec2.operator_name = "操作员";
-            rec2.success = true;
-            rec2.remark = "打磨工序完成，表面粗糙度达标";
-            rec2.process_sequence = nlohmann::ordered_json::array({"打磨"});
-            rec2.total_duration_sec = 27;
-            mgr.AddRecord(rec2);
+            // // Demo 2: successful grind only
+            // wolif::production::ProductionRecord rec2;
+            // rec2.input_time = "2026-10-14 10:05:11";
+            // rec2.finish_time = "2026-10-14 10:05:38";
+            // rec2.part_no = "WORKPIECE-20261014-002";
+            // rec2.process_name = "打磨 (grind)";
+            // rec2.operator_name = "操作员";
+            // rec2.success = true;
+            // rec2.remark = "打磨工序完成，表面粗糙度达标";
+            // rec2.process_sequence = nlohmann::ordered_json::array({"打磨"});
+            // rec2.total_duration_sec = 27;
+            // mgr.AddRecord(rec2);
 
-            // Demo 3: failed cut
-            wolif::production::ProductionRecord rec3;
-            rec3.input_time = "2026-10-14 09:58:42";
-            rec3.finish_time = "2026-10-14 09:59:15";
-            rec3.part_no = "WORKPIECE-20261014-003";
-            rec3.process_name = "切割 (cut)";
-            rec3.operator_name = "操作员";
-            rec3.success = false;
-            rec3.remark = "切割尺寸超差，已返工";
-            rec3.process_sequence = nlohmann::ordered_json::array({"切割"});
-            rec3.total_duration_sec = 33;
-            mgr.AddRecord(rec3);
+            // // Demo 3: failed cut
+            // wolif::production::ProductionRecord rec3;
+            // rec3.input_time = "2026-10-14 09:58:42";
+            // rec3.finish_time = "2026-10-14 09:59:15";
+            // rec3.part_no = "WORKPIECE-20261014-003";
+            // rec3.process_name = "切割 (cut)";
+            // rec3.operator_name = "操作员";
+            // rec3.success = false;
+            // rec3.remark = "切割尺寸超差，已返工";
+            // rec3.process_sequence = nlohmann::ordered_json::array({"切割"});
+            // rec3.total_duration_sec = 33;
+            // mgr.AddRecord(rec3);
         }
     }
 

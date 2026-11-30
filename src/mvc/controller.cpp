@@ -14,10 +14,15 @@
 
 #include <QDebug>
 #include <QDateTime>
+#include <QImage>
 #include <QtGlobal>
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <random>
+
+// 只使用其中的像素格式枚举常量做格式判定/转换（不链接 SDK）。
+#include "camera/MvCameraControl.h"
 
 using wolif::event::EventBus;
 
@@ -64,6 +69,129 @@ std::vector<std::string> flowStepSequence(
     return out;
 }
 
+// ---- camera frame pixel conversion (Hikvision MvGvspPixelType -> QImage) ----
+
+QString pixelTypeName(uint32_t pt) {
+    switch (pt) {
+        case PixelType_Gvsp_Mono8:     return "Mono8";
+        case PixelType_Gvsp_Mono10:    return "Mono10";
+        case PixelType_Gvsp_Mono12:    return "Mono12";
+        case PixelType_Gvsp_Mono16:    return "Mono16";
+        case PixelType_Gvsp_BayerRG8:  return "BayerRG8";
+        case PixelType_Gvsp_BayerGR8:  return "BayerGR8";
+        case PixelType_Gvsp_BayerGB8:  return "BayerGB8";
+        case PixelType_Gvsp_BayerBG8:  return "BayerBG8";
+        case PixelType_Gvsp_RGB8_Packed:  return "RGB8";
+        case PixelType_Gvsp_BGR8_Packed:  return "BGR8";
+        default: return QString("pt=%1").arg(pt, 0, 16);
+    }
+}
+
+/// Simple 2x2-neighbour Bayer demosaic (RGGB/GRBG/GBRG/BGGR), good enough
+/// for a live debug preview.
+QImage bayerToRgb(const uint8_t* p, uint32_t w, uint32_t h,
+                  uint32_t rowBytes, uint32_t bayer) {
+    QImage out(w, h, QImage::Format_RGB888);
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = p + static_cast<size_t>(y) * rowBytes;
+        const uint8_t* rowN = p + static_cast<size_t>(std::min(y + 1, h - 1)) * rowBytes;
+        uint8_t* dst = out.scanLine(static_cast<int>(y));
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t xn = std::min(x + 1, w - 1);
+            const uint8_t v00 = row[x], v01 = row[xn];
+            const uint8_t v10 = rowN[x], v11 = rowN[xn];
+            const bool ex = (x % 2) == 0, ey = (y % 2) == 0;
+            uint8_t r = 0, g = 0, b = 0;
+            switch (bayer) {
+                case PixelType_Gvsp_BayerRG8:  // RG / GB
+                    if (ey && ex)      { r = v00; g = (v01 + v10 + 1) / 2; b = v11; }
+                    else if (ey)       { g = v00; r = v01; b = v10; }
+                    else if (ex)       { g = v00; r = v10; b = v01; }
+                    else               { b = v00; g = (v01 + v10 + 1) / 2; r = v11; }
+                    break;
+                case PixelType_Gvsp_BayerGR8:  // GR / BG
+                    if (ey && ex)      { g = v00; r = v01; b = v10; }
+                    else if (ey)       { r = v00; g = (v01 + v10 + 1) / 2; b = v11; }
+                    else if (ex)       { b = v00; g = (v01 + v10 + 1) / 2; r = v11; }
+                    else               { g = v00; r = v10; b = v01; }
+                    break;
+                case PixelType_Gvsp_BayerGB8:  // GB / RG
+                    if (ey && ex)      { g = v00; b = v01; r = v10; }
+                    else if (ey)       { b = v00; g = (v01 + v10 + 1) / 2; r = v11; }
+                    else if (ex)       { r = v00; g = (v01 + v10 + 1) / 2; b = v11; }
+                    else               { g = v00; b = v10; r = v01; }
+                    break;
+                case PixelType_Gvsp_BayerBG8:  // BG / GR
+                    if (ey && ex)      { b = v00; g = (v01 + v10 + 1) / 2; r = v11; }
+                    else if (ey)       { g = v00; b = v01; r = v10; }
+                    else if (ex)       { g = v00; b = v10; r = v01; }
+                    else               { r = v00; g = (v01 + v10 + 1) / 2; b = v11; }
+                    break;
+                default:
+                    g = v00; r = v00; b = v00;
+                    break;
+            }
+            dst[x * 3] = r; dst[x * 3 + 1] = g; dst[x * 3 + 2] = b;
+        }
+    }
+    return out;
+}
+
+/// Convert a raw camera frame to QImage. Returns a null QImage on failure.
+QImage frameToQImage(uint32_t w, uint32_t h, uint32_t pixelType,
+                     uint32_t stride,
+                     const std::shared_ptr<const std::vector<uint8_t>>& data) {
+    if (!data || data->empty() || w == 0 || h == 0) return QImage();
+    const uint8_t* p = data->data();
+    const size_t bytes = data->size();
+    const uint32_t rowBytes = stride ? stride
+                                     : static_cast<uint32_t>(bytes / h);
+    switch (pixelType) {
+        case PixelType_Gvsp_Mono8:
+            return QImage(p, static_cast<int>(w), static_cast<int>(h),
+                          static_cast<int>(rowBytes), QImage::Format_Grayscale8)
+                .copy();
+        case PixelType_Gvsp_BayerRG8:
+        case PixelType_Gvsp_BayerGR8:
+        case PixelType_Gvsp_BayerGB8:
+        case PixelType_Gvsp_BayerBG8:
+            return bayerToRgb(p, w, h, rowBytes, pixelType);
+        case PixelType_Gvsp_RGB8_Packed:
+            return QImage(p, static_cast<int>(w), static_cast<int>(h),
+                          static_cast<int>(rowBytes), QImage::Format_RGB888)
+                .copy();
+        case PixelType_Gvsp_BGR8_Packed: {
+            std::vector<uint8_t> rgb(bytes);
+            for (size_t i = 0; i + 2 < bytes; i += 3) {
+                rgb[i] = p[i + 2]; rgb[i + 1] = p[i + 1]; rgb[i + 2] = p[i];
+            }
+            return QImage(rgb.data(), static_cast<int>(w), static_cast<int>(h),
+                          static_cast<int>(rowBytes), QImage::Format_RGB888)
+                .copy();
+        }
+        case PixelType_Gvsp_Mono10:
+        case PixelType_Gvsp_Mono12:
+        case PixelType_Gvsp_Mono16: {
+            // Unpacked 16-bit samples: take the high byte for display.
+            std::vector<uint8_t> gray(static_cast<size_t>(w) * h);
+            const size_t n = std::min<size_t>(static_cast<size_t>(w) * h,
+                                              bytes / 2);
+            for (size_t i = 0; i < n; ++i) gray[i] = p[i * 2 + 1];
+            return QImage(gray.data(), static_cast<int>(w), static_cast<int>(h),
+                          static_cast<int>(w), QImage::Format_Grayscale8)
+                .copy();
+        }
+        default:
+            // Fallback: treat as 8-bit gray when the buffer looks like one byte
+            // per pixel.
+            if (rowBytes == w && bytes >= static_cast<size_t>(w) * h)
+                return QImage(p, static_cast<int>(w), static_cast<int>(h),
+                              static_cast<int>(rowBytes),
+                              QImage::Format_Grayscale8).copy();
+            return QImage();
+    }
+}
+
 }  // namespace
 
 namespace wolif {
@@ -71,10 +199,19 @@ namespace hmi {
 
 Controller::Controller(AppModel* app, RecipeModel* recipe, ToolRackModel* rack,
                        DeviceModel* dev, TrajectoryModel* traj, LogModel* log,
+                       CameraModel* cam, ProfileModel* profile,
                        scheduler::Scheduler* scheduler,
                        QObject* parent)
     : QObject(parent), app_(app), recipe_(recipe), rack_(rack),
-      dev_(dev), traj_(traj), log_(log), scheduler_(scheduler) {
+      dev_(dev), traj_(traj), log_(log), cam_(cam), profile_(profile),
+      scheduler_(scheduler) {
+
+    // Queued delivery of camera frames across threads (shared_ptr payload).
+    qRegisterMetaType<uint64_t>("uint64_t");
+    qRegisterMetaType<uint32_t>("uint32_t");
+    qRegisterMetaType<int32_t>("int32_t");
+    qRegisterMetaType<std::shared_ptr<const std::vector<uint8_t>>>(
+        "std::shared_ptr<const std::vector<uint8_t>>");
 
     currentFlow_ = std::make_shared<wolif::process::FullProcessFlow>();
 
@@ -103,6 +240,14 @@ Controller::Controller(AppModel* app, RecipeModel* recipe, ToolRackModel* rack,
             this, &Controller::onConfigSnapshot);
     connect(this, &Controller::configSavedRequested,
             this, &Controller::onConfigSaved);
+    connect(this, &Controller::cameraFrameRequested,
+            this, &Controller::onCameraFrame);
+    connect(this, &Controller::detectionRequested,
+            this, &Controller::onDetection);
+    connect(this, &Controller::profileCommittedRequested,
+            this, &Controller::onProfileCommitted);
+    connect(this, &Controller::profilePersistFailedRequested,
+            this, &Controller::onProfilePersistFailed);
 
     // ---- EventBus subscriptions. Each lambda runs on the EventBus dispatcher
     // thread (after EventBus::start()). They MUST NOT touch QObject state;
@@ -206,6 +351,61 @@ Controller::Controller(AppModel* app, RecipeModel* recipe, ToolRackModel* rack,
         wolif::event::ConfigSavedEvent::kTopic,
         [this](const wolif::event::ConfigSavedEvent& e) {
             emit configSavedRequested(e.ok, QString::fromStdString(e.message));
+        });
+
+    // vision.frame: camera driver publishes every grabbed frame (in-memory
+    // payload). The lambda only emits a Qt signal; the frame is written into
+    // CameraModel on the GUI thread (see onCameraFrame).
+    sub_cam_frame_ = EventBus::instance().subscribe<wolif::event::CameraFrameEvent>(
+        wolif::event::topic::kCameraFrame,
+        [this](const wolif::event::CameraFrameEvent& e) {
+            emit cameraFrameRequested(e.seq, e.width, e.height, e.pixel_type,
+                                      e.stride, e.data);
+        });
+
+    // vision.detected: detection results from the backend service.
+    // Forward to CameraModel on the GUI thread.
+    sub_detection_ = EventBus::instance().subscribe<wolif::event::DetectionEvent>(
+        wolif::event::DetectionEvent::kTopic,
+        [this](const wolif::event::DetectionEvent& e) {
+            if (!cam_) return;
+            QVector<wolif::hmi::Box> boxes;
+            boxes.reserve(e.boxes.size());
+            for (const auto& b : e.boxes) {
+                wolif::hmi::Box r;
+                r.x = b.x; r.y = b.y; r.w = b.w; r.h = b.h;
+                r.score = b.score;
+                boxes.push_back(r);
+            }
+            // Directly call thread-safe setter. No custom signal/slot needed,
+            // avoids QVector<custom-type> queued connection issues.
+            cam_->setBoxesThreadSafe(boxes, e.inference_ms);
+        });
+
+    // srlink.profile.committed: line-scan profile persisted (CSV + COW snapshot).
+    // The lambda only emits a Qt signal; ProfileModel is written on the GUI
+    // thread (see onProfileCommitted), where it triggers the waveform repaint.
+    sub_profile_committed_ = EventBus::instance().subscribe<wolif::event::SrlProfileCommittedEvent>(
+        wolif::event::SrlProfileCommittedEvent::kTopic,
+        [this](const wolif::event::SrlProfileCommittedEvent& e) {
+            QVector<int> heights;
+            if (e.heightdata) {
+                heights.reserve((int)e.heightdata->size());
+                for (int v : *e.heightdata) heights.push_back(v);
+            }
+            emit profileCommittedRequested(e.version, e.seq, e.width, e.x_pitch,
+                                           QString::fromStdString(e.csv_file),
+                                           heights);
+        });
+
+    // srlink.profile.persist_failed: material layer failed to write the CSV.
+    // Data itself is fine (the driver already returned it); only persistence
+    // failed. Report via log/UI without blocking the driver.
+    sub_profile_persist_failed_ = EventBus::instance().subscribe<wolif::event::SrlProfilePersistFailedEvent>(
+        wolif::event::SrlProfilePersistFailedEvent::kTopic,
+        [this](const wolif::event::SrlProfilePersistFailedEvent& e) {
+            emit profilePersistFailedRequested(QString::fromStdString(e.csv_file),
+                                               e.error_code);
         });
 
     // Ask backend for current config on startup.
@@ -422,6 +622,84 @@ void Controller::onConfigSnapshot(const QString& json) {
 void Controller::onConfigSaved(bool ok, const QString& message) {
     app_->setLastEvent(ok ? QString("配置已保存: %1").arg(message)
                           : QString("保存失败: %1").arg(message));
+}
+
+void Controller::onCameraFrame(uint64_t seq, uint32_t width, uint32_t height,
+                               uint32_t pixelType, uint32_t stride,
+                               std::shared_ptr<const std::vector<uint8_t>> data) {
+    if (!cam_) {
+        static bool warn_no_cam = false;
+        if (!warn_no_cam) { std::cout << "[onCameraFrame] WARNING: cam_ is null" << std::endl; warn_no_cam = true; }
+        return;
+    }
+    static int dbg_cnt = 0;
+    if (++dbg_cnt % 30 == 1) {
+        std::cout << "[onCameraFrame] frame #" << seq << ": " << width << "x" << height
+                  << " type=" << pixelType << " stride=" << stride << std::endl;
+    }
+    QImage img = frameToQImage(width, height, pixelType, stride, data);
+    if (img.isNull()) {
+        static bool warn_null = false;
+        if (!warn_null) { std::cout << "[onCameraFrame] WARNING: QImage is null, unsupported pixel format!" << std::endl; warn_null = true; }
+        return;
+    }
+    const QString meta = QString("%1x%2 · %3 · #%4")
+                             .arg(width).arg(height)
+                             .arg(pixelTypeName(pixelType))
+                             .arg(seq);
+    cam_->setFrame(img, seq, meta);
+}
+
+void Controller::onDetection(const QVector<wolif::hmi::Box>& boxes,
+                             uint64_t frameSeq, float inferMs) {
+    static int dbg = 0;
+    if (++dbg % 30 == 1) {
+        std::cerr << "[Controller::onDetection] boxes=" << boxes.size()
+                  << " seq=" << frameSeq << " infer_ms=" << inferMs << "\n";
+        for (int i = 0; i < boxes.size(); ++i) {
+            std::cerr << "  box[" << i << "] x=" << boxes[i].x
+                      << " y=" << boxes[i].y
+                      << " w=" << boxes[i].w
+                      << " h=" << boxes[i].h
+                      << " score=" << boxes[i].score << "\n";
+        }
+    }
+    if (!cam_) {
+        std::cerr << "[Controller::onDetection] cam_ is NULL!\n";
+        return;
+    }
+    cam_->setBoxes(boxes, frameSeq, inferMs);
+}
+
+void Controller::onProfileCommitted(uint64_t version, uint64_t seq,
+                                    uint32_t width, double xPitch,
+                                    const QString& csvFile,
+                                    const QVector<int>& heights) {
+    if (!profile_) {
+        static bool warn_no_profile = false;
+        if (!warn_no_profile) { std::cout << "[onProfileCommitted] WARNING: profile_ is null" << std::endl; warn_no_profile = true; }
+        return;
+    }
+    static int dbg_cnt = 0;
+    if (++dbg_cnt % 1 == 0) {
+        std::cout << "[onProfileCommitted] v" << version << " seq=" << seq
+                  << " width=" << width << " pitch=" << xPitch
+                  << " pts=" << heights.size()
+                  << " csv=" << csvFile.toStdString() << std::endl;
+    }
+    profile_->setProfile(version, seq, (int)width, xPitch, csvFile, heights);
+}
+
+void Controller::onProfilePersistFailed(const QString& csvFile, int errorCode) {
+    // 数据本身已读到（驱动返回成功）；只有物料层落盘失败。走系统日志，不阻断测量。
+    std::cout << "[onProfilePersistFailed] CSV 落盘失败 rc=" << errorCode
+              << " csv=" << csvFile.toStdString() << "（数据已采集，波形仍显示）"
+              << std::endl;
+    wolif::event::SysLogEvent ev;
+    ev.level = "warn";
+    ev.source = "srlink";
+    ev.message = "线扫数据已采集但 CSV 落盘失败 rc=" + std::to_string(errorCode);
+    EventBus::instance().publish(wolif::event::topic::kSysLog, ev);
 }
 
 // ---- Command processing (GUI thread) ------------------------------------
