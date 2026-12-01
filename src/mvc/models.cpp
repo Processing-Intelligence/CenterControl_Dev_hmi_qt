@@ -69,8 +69,13 @@ void RecipeModel::setSel(int i) {
 void RecipeModel::move(int delta) {
     const int n = selStep + delta;
     if (n < 0 || n >= names.size()) return;
-    names.swapItemsAt(selStep, n);
-    datas.swapItemsAt(selStep, n);
+    #if QT_VERSION >= QT_VERSION_CHECK(6,0,0)
+        names.swapItemsAt(selStep, n);
+        datas.swapItemsAt(selStep, n);
+    #else
+        names.swap(selStep, n);
+        datas.swap(selStep, n);
+    #endif
     selStep = n;
     emit selChanged(n);
     emit listChanged();
